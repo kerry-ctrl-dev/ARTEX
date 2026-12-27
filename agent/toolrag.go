@@ -6,6 +6,7 @@ import (
 	"log"
 	"math"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -144,9 +145,29 @@ func bm25Score(query string, tools []actool.CoreTool) ([]float64, error) {
 	return scores, nil
 }
 
-// tokenize lowercases and splits on non-alphanumerics ("sql_injection" → sql, injection).
+// camelAcronym splits an acronym run from the word that follows it
+// ("HTTPServer" → "HTTP Server"); camelUpper splits a lower/digit → upper
+// transition ("getUserProfile" → "get User Profile"). Together they separate the
+// words of a run-together identifier — the naming style MCP/skill tool names use
+// (e.g. mcp__srv__listFiles) — so a glued name still tokenizes into its parts.
+var (
+	camelAcronym = regexp.MustCompile(`([A-Z]+)([A-Z][a-z])`)
+	camelUpper   = regexp.MustCompile(`([a-z0-9])([A-Z])`)
+)
+
+// splitCamel separates the words inside an identifier, leaving already-separated
+// text unchanged.
+func splitCamel(s string) string {
+	s = camelAcronym.ReplaceAllString(s, "$1 $2")
+	return camelUpper.ReplaceAllString(s, "$1 $2")
+}
+
+// tokenize lowercases and splits on non-alphanumerics and on identifier word
+// boundaries ("sql_injection" → sql, injection; "getUserProfile" → get, user,
+// profile). Case is resolved after splitting, since the boundary detection needs
+// the original casing.
 func tokenize(s string) []string {
-	return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+	return strings.FieldsFunc(strings.ToLower(splitCamel(s)), func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 	})
 }

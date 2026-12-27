@@ -302,11 +302,19 @@ func capBlockReason(s string) string {
 
 var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit|429|captcha|denied)\b`)
 
+// shellResultTools are the tool surfaces whose results the Observer attributes:
+// Bash plus the interactive-shell tools (shell_open's command, shell_send's
+// text), which run the same kind of command and produce the same kind of output.
+// Other tools' results (WebFetch pages, MCP output) are target/content text,
+// where a stray "403"/"blocked" is the content's own wording rather than a gated
+// command outcome, so they stay out of the attribution.
+var shellResultTools = map[string]bool{"Bash": true, "shell_open": true, "shell_send": true}
+
 // postToolUse is the Observer failure-attribution hook (G5): it classifies tool
 // results into blocked / error / ok so the planner can change strategy instead
 // of giving up at a WAF.
 func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
-	if ev.ToolName != "Bash" {
+	if !shellResultTools[ev.ToolName] {
 		return hook.Result{}
 	}
 	class := "ok"

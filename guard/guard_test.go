@@ -212,4 +212,24 @@ func TestShortBlockReasonUnchanged(t *testing.T) {
 	}
 }
 
+// The Observer classifies the command surfaces (Bash + the interactive shell)
+// and leaves content tools (WebFetch) out, so target page text can't inflate the
+// blocked/error counts.
+func TestObserverClassifiesShellSurfacesOnly(t *testing.T) {
+	g := New()
+	ctx := context.Background()
+	post := func(tool, result string, isErr bool) {
+		g.Hooks().PostToolUse(ctx, tool, []byte(`{}`), []byte(result), isErr)
+	}
+	post("Bash", `"403 forbidden"`, true)            // blocked (target defense)
+	post("shell_send", `"connection refused"`, true) // error (command failed)
+	post("shell_open", `"uid=0(root)"`, false)       // ok
+	post("WebFetch", `"403 forbidden"`, true)        // content tool → not attributed
+
+	a := g.Attributions()
+	if a["blocked"] != 1 || a["error"] != 1 || a["ok"] != 1 {
+		t.Fatalf("attributions = %v, want blocked=1 error=1 ok=1", a)
+	}
+}
+
 var _ = hook.PreToolUse
