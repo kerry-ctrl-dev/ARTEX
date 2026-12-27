@@ -482,6 +482,14 @@ func capBlockReason(s string) string {
 
 var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit|429|captcha|denied)\b`)
 
+// shellResultTools are the tool surfaces whose results the Observer attributes:
+// Bash plus the interactive-shell tools (shell_open's command, shell_send's
+// text), which run the same kind of command and produce the same kind of output.
+// Other tools' results (WebFetch pages, MCP output) are target/content text,
+// where a stray "403"/"blocked" is the content's own wording rather than a gated
+// command outcome, so they stay out of the attribution.
+var shellResultTools = map[string]bool{"Bash": true, "shell_open": true, "shell_send": true}
+
 // postToolUse is the Observer failure-attribution hook (G5): it classifies tool
 // results into blocked / error / ok so the planner can change strategy instead
 // of giving up at a WAF.
@@ -490,7 +498,7 @@ func (g *Guard) postToolUse(ctx context.Context, ev hook.Event) hook.Result {
 	if !ev.IsError {
 		intercept.RecordStatefulReadOnly(ctx, ev.ToolName, ev.Input, "", "")
 	}
-	if ev.ToolName != "Bash" && ev.ToolName != "py_exec" {
+	if !shellResultTools[ev.ToolName] && ev.ToolName != "py_exec" {
 		return hook.Result{}
 	}
 	class := "ok"
@@ -512,6 +520,42 @@ func (g *Guard) Attributions() map[string]int {
 	defer g.mu.Unlock()
 	out := make(map[string]int, len(g.attrib))
 	maps.Copy(out, g.attrib)
+	return out
+}
+
+// PlatformBlocks summarizes the calls the platform itself refused — the audit
+// ring's "block" entries (deny rules, target-gate decisions, cancelled or
+// unapproved asks). These are ARTEX policy decisions, deliberately distinct from
+// the Observer's target-side "blocked" classification (a WAF/403 from the
+// target). The two must not be conflated: one is a wall to route around, the
+// other is a boundary to respect.
+type PlatformBlocks struct {
+	Total  int
+	ByTool map[string]int
+	Reason string // most recent block reason (raw, uncapped)
+}
+
+// PlatformBlocks returns the platform-block summary of the recorded gated calls,
+// or nil when none was blocked. A nil guard keeps no audit ring, so it reports
+// no blocks (callers such as the planner loop may run without a worker guard).
+func (g *Guard) PlatformBlocks() *PlatformBlocks {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var out *PlatformBlocks
+	for _, e := range g.audit {
+		if e.Action != "block" {
+			continue
+		}
+		if out == nil {
+			out = &PlatformBlocks{ByTool: map[string]int{}}
+		}
+		out.Total++
+		out.ByTool[e.Tool]++
+		out.Reason = e.Reason
+	}
 	return out
 }
 

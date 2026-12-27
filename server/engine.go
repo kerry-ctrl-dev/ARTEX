@@ -1909,6 +1909,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if e.plannerEscalation != nil {
 			pctx = e.plannerEscalation(pctx, t, planner)
 		}
+		if pb := t.Guard.PlatformBlocks(); pb != nil {
+			pctx = agent.WithPlatformBlocks(pctx, agent.PlatformBlocks{Total: pb.Total, ByTool: pb.ByTool, Reason: pb.Reason})
+		}
 		resets := t.planResets.Load()
 		if e.openTournament(pctx, t) {
 			emit = func(r db.Activity) {
@@ -2817,14 +2820,27 @@ func (e *Engine) claimNext(t *Task, name string) (*db.Node, string, time.Time) {
 	}
 	if hold == nil && len(high) == 0 {
 		claimedAt := time.Now()
-		if in, token, _ := t.Store.ClaimNextReadyIntent(name); in != nil {
+		in, token, err := t.Store.ClaimNextReadyIntent(name)
+		if err != nil {
+			// A claim error is systemic (token generation or a DB failure); a lost
+			// race against another worker returns ("", nil) instead.
+			log.Printf("[worker %s] task %s could not claim a ready intent, will retry: %v", name, t.ID, err)
+		} else if in != nil {
 			return in, token, claimedAt
 		}
 		// Nothing was free. The walk below also waits for a row that is only locked now.
 	}
 	tryClaim := func(in *db.Node) (*db.Node, string, time.Time) {
 		claimedAt := time.Now()
-		if token, _ := t.Store.ClaimIntentToken(in.ID, name); token != "" {
+		token, err := t.Store.ClaimIntentToken(in.ID, name)
+		if err != nil {
+			// A claim error here is systemic (token generation or a DB failure); a lost
+			// race against another worker returns ("", nil) instead. Log it so a
+			// persistent fault stalls loudly instead of looking like an empty frontier.
+			log.Printf("[worker %s] task %s could not claim intent #%d, will retry: %v", name, t.ID, in.ID, err)
+			return nil, "", time.Time{}
+		}
+		if token != "" {
 			return in, token, claimedAt
 		}
 		return nil, "", time.Time{}
@@ -2869,6 +2885,12 @@ func (e *Engine) claimNext(t *Task, name string) (*db.Node, string, time.Time) {
 		return nil, "", time.Time{}
 	}
 	fr, err := t.Store.ReadyFrontier(limit)
+	if err != nil {
+		// A frontier read failure is a store fault, not an empty frontier. Log it and
+		// let the worker loop retry after its backoff, so a persistent problem stalls
+		// loudly instead of looking like there is simply nothing left to claim.
+		log.Printf("[worker %s] task %s could not read the ready frontier, will retry: %v", name, t.ID, err)
+	}
 	for err == nil && len(fr) > 0 {
 		last := fr[len(fr)-1]
 		for _, in := range fr {
@@ -2898,7 +2920,11 @@ func (e *Engine) claimNext(t *Task, name string) (*db.Node, string, time.Time) {
 		if (hold == nil && len(deferred) == 0) || len(fr) < limit {
 			break
 		}
-		fr, err = t.Store.ReadyFrontierAfter(last.Priority, last.ID, limit)
+		next, nerr := t.Store.ReadyFrontierAfter(last.Priority, last.ID, limit)
+		if nerr != nil {
+			log.Printf("[worker %s] task %s could not page the ready frontier, will retry: %v", name, t.ID, nerr)
+		}
+		fr, err = next, nerr
 	}
 	return claimDeferred()
 }

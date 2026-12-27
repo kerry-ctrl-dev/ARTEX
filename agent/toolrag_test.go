@@ -42,6 +42,38 @@ func ragNames(tools []actool.CoreTool) (out []string) {
 
 const ragQuery = "Find SQL injection in the web login form"
 
+// Identifier word boundaries must be split so a run-together tool name matches a
+// spaced query: camelCase/PascalCase, acronym runs, and the namespaced MCP style.
+func TestTokenizeSplitsIdentifierCamel(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		want []string
+	}{
+		{"getUserProfile", []string{"get", "user", "profile"}},
+		{"HTTPServer", []string{"http", "server"}},
+		{"sql_injection", []string{"sql", "injection"}},
+		{"mcp__srv__listFiles", []string{"mcp", "srv", "list", "files"}},
+		{"already spaced", []string{"already", "spaced"}},
+	} {
+		if got := tokenize(c.in); !slices.Equal(got, c.want) {
+			t.Errorf("tokenize(%q) = %v, want %v", c.in, got, c.want)
+		}
+	}
+}
+
+// A camelCase tool name is now retrievable by its spaced description words,
+// which the previous identifier-glued tokenization missed.
+func TestToolRAGMatchesCamelCaseName(t *testing.T) {
+	tools := append(ragCatalog(20), ragTool("runPortScan", "Discover open services on a host"))
+	ranked, err := rankTools("discover open services on a host", tools, bm25Score)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := ragNames(ranked); n[0] != "runPortScan" {
+		t.Fatalf("top = %s, want runPortScan (%v)", n[0], n)
+	}
+}
+
 func TestToolRAGRanksInjectionAboveScan(t *testing.T) {
 	ranked, err := rankTools(ragQuery, ragCatalog(5), bm25Score)
 	if err != nil {

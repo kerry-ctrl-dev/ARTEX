@@ -560,6 +560,9 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, budget bool,
 	tTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	// The final round judges, it does not explore: a gated call never waits here.
 	fctx = e.plannerGateContext(fctx, t, 0)
+	if pb := t.Guard.PlatformBlocks(); pb != nil {
+		fctx = agent.WithPlatformBlocks(fctx, agent.PlatformBlocks{Total: pb.Total, ByTool: pb.ByTool, Reason: pb.Reason})
+	}
 	e.BeginLLMCall(t.ID)
 	triggers := e.filterStaleTransientHints(t.drainTriggers())
 	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, triggers, t.TargetGuard.Hooks(), emit)
