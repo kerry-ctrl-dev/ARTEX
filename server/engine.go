@@ -1392,9 +1392,24 @@ func sleepCtx(ctx context.Context, d time.Duration) (done bool) {
 }
 
 func (e *Engine) claimNext(t *Task, name string) (*db.Node, string) {
-	fr, _ := t.Store.Frontier(20)
+	fr, err := t.Store.Frontier(20)
+	if err != nil {
+		// A frontier read failure is a store fault, not an empty frontier. Log it and
+		// let the worker loop retry after its backoff, so a persistent problem stalls
+		// loudly instead of looking like there is simply nothing left to claim.
+		log.Printf("[worker %s] task %s could not read the intent frontier, will retry: %v", name, t.ID, err)
+		return nil, ""
+	}
 	for _, in := range fr {
-		if token, _ := t.Store.ClaimIntentToken(in.ID, name); token != "" {
+		token, err := t.Store.ClaimIntentToken(in.ID, name)
+		if err != nil {
+			// A claim error here is systemic (token generation or a DB failure); a lost
+			// race against another worker returns ("", nil) instead. Stop the scan and
+			// retry after the backoff rather than hammering the remaining entries.
+			log.Printf("[worker %s] task %s could not claim intent #%d, will retry: %v", name, t.ID, in.ID, err)
+			return nil, ""
+		}
+		if token != "" {
 			return in, token
 		}
 	}
