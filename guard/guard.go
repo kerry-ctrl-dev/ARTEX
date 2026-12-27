@@ -341,6 +341,38 @@ func (g *Guard) Attributions() map[string]int {
 	return out
 }
 
+// PlatformBlocks summarizes the calls the platform itself refused — the audit
+// ring's "block" entries (deny rules, target-gate decisions, cancelled or
+// unapproved asks). These are ARTEX policy decisions, deliberately distinct from
+// the Observer's target-side "blocked" classification (a WAF/403 from the
+// target). The two must not be conflated: one is a wall to route around, the
+// other is a boundary to respect.
+type PlatformBlocks struct {
+	Total  int
+	ByTool map[string]int
+	Reason string // most recent block reason (raw, uncapped)
+}
+
+// PlatformBlocks returns the platform-block summary of the recorded gated calls,
+// or nil when none was blocked.
+func (g *Guard) PlatformBlocks() *PlatformBlocks {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var out *PlatformBlocks
+	for _, e := range g.audit {
+		if e.Action != "block" {
+			continue
+		}
+		if out == nil {
+			out = &PlatformBlocks{ByTool: map[string]int{}}
+		}
+		out.Total++
+		out.ByTool[e.Tool]++
+		out.Reason = e.Reason
+	}
+	return out
+}
+
 func (g *Guard) block(tool, reason, cmd string) hook.Result {
 	g.record(tool, "block", reason, cmd)
 	return hook.Result{Decision: "block", Message: reason}

@@ -8,6 +8,29 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
+// The platform-block notice renders only when something was blocked, and carries
+// the self-describing "policy, not target defense" framing plus the per-tool
+// breakdown and the latest reason.
+func TestPlannerPlatformBlock(t *testing.T) {
+	if got := plannerPlatformBlock(context.Background()); got != "" {
+		t.Fatalf("no value: got %q, want empty", got)
+	}
+	if got := plannerPlatformBlock(WithPlatformBlocks(context.Background(), PlatformBlocks{})); got != "" {
+		t.Fatalf("zero total: got %q, want empty", got)
+	}
+	ctx := WithPlatformBlocks(context.Background(), PlatformBlocks{
+		Total:  3,
+		ByTool: map[string]int{"Bash": 2, "shell_send": 1},
+		Reason: "target app.example.com:443 is outside the authorized scope",
+	})
+	got := plannerPlatformBlock(ctx)
+	for _, want := range []string{"3 tool call", "Bash×2", "shell_send×1", "not target defense", "app.example.com"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("block %q missing %q", got, want)
+		}
+	}
+}
+
 // spend records n tokens as one task-level call; finishWorker records one
 // finished worker run of n tokens (it feeds the per-worker estimate).
 func spend(l *BudgetLedger, n int) { l.Record(llm.Usage{InputTokens: n}) }

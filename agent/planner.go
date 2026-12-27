@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 
@@ -398,6 +399,65 @@ func plannerSituational(evs []TriggerEvent, look triggerLookup, data map[string]
 	return env.intro() + renderTriggers(evs, env, look) + renderGraphOverview(data, env)
 }
 
+// PlatformBlocks is the task's platform-block summary carried to one planner
+// round on ctx (see guard.Guard.PlatformBlocks). A zero Total or an absent value
+// renders nothing. It is the ARTEX policy signal — calls the platform refused —
+// kept deliberately separate from the Observer's target-side "blocked" counts.
+type PlatformBlocks struct {
+	Total  int
+	ByTool map[string]int
+	Reason string
+}
+
+type platformBlocksKey struct{}
+
+// WithPlatformBlocks attaches a task's platform-block summary to ctx.
+func WithPlatformBlocks(ctx context.Context, b PlatformBlocks) context.Context {
+	return context.WithValue(ctx, platformBlocksKey{}, b)
+}
+
+// plannerPlatformBlock is the code-owned notice appended to the planner's
+// situational block when the platform has been refusing the task's calls. It is
+// self-describing (the instruction rides with the data, like stagnation_warning)
+// so no prompt-template change is needed on deployed installs. Empty when nothing
+// was blocked. It tells the planner to route around ARTEX policy, not to defeat
+// it — the opposite of the enticement a target's WAF presents.
+func plannerPlatformBlock(ctx context.Context) string {
+	b, _ := ctx.Value(platformBlocksKey{}).(PlatformBlocks)
+	if b.Total == 0 {
+		return ""
+	}
+	type toolCount struct {
+		tool string
+		n    int
+	}
+	counts := make([]toolCount, 0, len(b.ByTool))
+	for tool, n := range b.ByTool {
+		counts = append(counts, toolCount{tool, n})
+	}
+	sort.Slice(counts, func(i, j int) bool {
+		if counts[i].n != counts[j].n {
+			return counts[i].n > counts[j].n
+		}
+		return counts[i].tool < counts[j].tool
+	})
+	parts := make([]string, len(counts))
+	for i, c := range counts {
+		parts[i] = fmt.Sprintf("%s×%d", c.tool, c.n)
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "\n\n[ARTEX platform blocks (policy, not target defense)]: %d tool call(s) by this task's workers were refused by the platform: %s.",
+		b.Total, strings.Join(parts, ", "))
+	if reason := strings.Join(strings.Fields(b.Reason), " "); reason != "" {
+		if r := []rune(reason); len(r) > 300 {
+			reason = string(r[:300]) + "…"
+		}
+		fmt.Fprintf(&sb, " Latest reason: %s.", reason)
+	}
+	sb.WriteString(" These are ARTEX policy decisions (scope, operator rules, or approvals), not a target defense to bypass — do not dispatch directions whose calls the platform refuses; pivot to an approach inside the operator's scope and rules, or judge the goal on the evidence already gathered.")
+	return sb.String()
+}
+
 // plannerDefaultTmpl is the built-in EDITABLE body (section [A]) of the planner
 // prompt, seeded into agent_prompts. Goal is a {{.Goal}} template var; the
 // intermediate artifact output rules tail is code-owned (artifactSpec) and appended
@@ -505,6 +565,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// Task budget (off by default, see budget.go): the remaining-budget line, and on
 	// the forced wrap-up round the budget wrap-up instruction. Empty without a budget.
 	situational += plannerBudgetBlock(ctx)
+	// Platform-block notice (see plannerPlatformBlock): the calls the platform has
+	// been refusing this task — ARTEX policy, not a target defense — so the planner
+	// stops re-dispatching directions that only reproduce blocked calls.
+	situational += plannerPlatformBlock(ctx)
 	// Coverage ledger (coverage-only): compact line each round; capped gap list on a
 	// wrap-up round. Its agent-reported gap lines are framed with this message's env.
 	budgetRound, _ := ctx.Value(budgetRoundKey{}).(BudgetRound)

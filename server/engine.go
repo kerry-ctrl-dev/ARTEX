@@ -926,6 +926,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		triggers := t.drainTriggers()
 		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
 		pctx := e.budgetRoundCtx(e.plannerGateContext(ectx, t, intercept.DefaultTargetWaitBound), t, false)
+		if pb := t.Guard.PlatformBlocks(); pb != nil {
+			pctx = agent.WithPlatformBlocks(pctx, agent.PlatformBlocks{Total: pb.Total, ByTool: pb.ByTool, Reason: pb.Reason})
+		}
 		e.BeginLLMCall(t.ID)
 		met, reason, err := planner.Plan(pctx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, t.TargetGuard.Hooks(), emit)
 		e.EndLLMCall(t.ID)

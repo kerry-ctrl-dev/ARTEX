@@ -232,4 +232,26 @@ func TestObserverClassifiesShellSurfacesOnly(t *testing.T) {
 	}
 }
 
+// PlatformBlocks counts only the platform's own blocks (deny rules, target gate,
+// cancelled asks), never the passing calls.
+func TestPlatformBlocksSummarizesBlocks(t *testing.T) {
+	g := New()
+	if g.PlatformBlocks() != nil {
+		t.Fatal("no blocks yet → want nil")
+	}
+	g.block("Bash", systemBlockMessage("destructive command"), "")
+	g.block("shell_send", TargetBlockMessage(intercept.TargetResult{Code: intercept.TargetDenied, Host: "app.example.com", Port: 443, Reason: "not in scope"}), "")
+	g.record("Bash", "allow", "", "ls") // an allow is not a block
+	pb := g.PlatformBlocks()
+	if pb == nil || pb.Total != 2 {
+		t.Fatalf("summary = %+v, want total 2", pb)
+	}
+	if pb.ByTool["Bash"] != 1 || pb.ByTool["shell_send"] != 1 {
+		t.Fatalf("byTool = %v, want Bash=1 shell_send=1", pb.ByTool)
+	}
+	if !strings.Contains(pb.Reason, "not in scope") {
+		t.Fatalf("reason = %q, want the latest block reason", pb.Reason)
+	}
+}
+
 var _ = hook.PreToolUse
