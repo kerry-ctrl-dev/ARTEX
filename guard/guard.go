@@ -536,8 +536,12 @@ type PlatformBlocks struct {
 }
 
 // PlatformBlocks returns the platform-block summary of the recorded gated calls,
-// or nil when none was blocked.
+// or nil when none was blocked. A nil guard keeps no audit ring, so it reports
+// no blocks (callers such as the planner loop may run without a worker guard).
 func (g *Guard) PlatformBlocks() *PlatformBlocks {
+	if g == nil {
+		return nil
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	var out *PlatformBlocks
