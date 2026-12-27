@@ -14,6 +14,7 @@ func TestPromptSeedsCarryFindingQualityGates(t *testing.T) {
 			for _, marker := range []string{
 				"attacker's goal achieved end to end",
 				"a number with its denominator",
+				"Severity tracks the measured impact, not the class",
 				"State the proof basis",
 				"at most three non-owned objects",
 			} {
@@ -27,6 +28,7 @@ func TestPromptSeedsCarryFindingQualityGates(t *testing.T) {
 		"## Measured impact",
 		"denominator",
 		"claim, not a measurement",
+		"calibrated to the measured impact rather than the vulnerability's class",
 	} {
 		if !strings.Contains(ReporterDefaultPrompt, marker) {
 			t.Errorf("reporter prompt missing measured-impact marker %q", marker)
