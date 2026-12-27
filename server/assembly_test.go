@@ -21,6 +21,20 @@ func hasSkillTool(tools []actool.CoreTool) bool {
 	return false
 }
 
+func TestTasklessDomainRegistryOmitsCVELookup(t *testing.T) {
+	tools := agent.NewToolSet(nil, "").AllDomainTools()
+	registry := domainRegistryFromTools(tools)
+	if _, ok := registry["cve_lookup"]; ok {
+		t.Fatal("task-less domain registry exposed cve_lookup without task proxy policy")
+	}
+	if _, ok := registry["py_exec"]; ok || names(tools)["py_exec"] == nil {
+		t.Fatal("task-less domain registry exposed py_exec, or the control lost it")
+	}
+	if _, ok := registry["knowledge_lookup"]; !ok {
+		t.Fatal("task-less domain registry unexpectedly dropped unrelated domain tools")
+	}
+}
+
 // TestAssembleVisibleSkill verifies a filesystem skill made visible to an agent is
 // packed into that agent's tool set (as the single Skill meta-tool) via the wired
 // ToolAugment hook. Skills live on disk under skillDir; visibility is a per-agent
@@ -28,11 +42,11 @@ func hasSkillTool(tools []actool.CoreTool) bool {
 func TestAssembleVisibleSkill(t *testing.T) {
 	dsn, _, err := db.DSN()
 	if err != nil {
-		t.Skipf("no database config (%v) — skipping", err)
+		db.SkipPGUnavailable(t, err)
 	}
 	pg, err := db.Open(dsn)
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		db.SkipPGUnavailable(t, err)
 	}
 	defer pg.Close()
 
@@ -48,7 +62,7 @@ func TestAssembleVisibleSkill(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	wireAgentAugment(pg, skillDir, nil)
+	wireAgentAugment(pg, skillDir, nil, ExecPrivilege{}, nil)
 	t.Cleanup(func() { agent.SetToolAugment(nil) })
 
 	ag, _ := pg.GetAgentByKey("planner")

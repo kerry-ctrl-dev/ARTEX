@@ -169,7 +169,7 @@ func (m *Manager) reloadRewriteRules() {
 	}
 	set := rewrite.Compile(rules, rewrite.Options{TraceKey: db.TrafficTraceKey(), Errors: &m.rewriteErrors})
 	for id, reason := range set.LoadErrors() {
-		log.Printf("[traffic] rewrite rule %d not loaded: %s", id, reason)
+		log.Printf("[traffic] rewrite rule %d not loaded: %q", id, reason)
 	}
 	m.rewriteSet.Store(set)
 	if m.traffic != nil {
@@ -216,7 +216,7 @@ func (s *Server) rewriteCreateRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req rewriteRuleReq
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -249,7 +249,7 @@ func (s *Server) rewriteUpdateRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req rewriteRuleReq
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -308,7 +308,7 @@ func (s *Server) rewriteToggleRule(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Enabled bool `json:"enabled"`
 	}
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}

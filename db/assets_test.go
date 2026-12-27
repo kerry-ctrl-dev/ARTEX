@@ -1,6 +1,7 @@
 package db
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -14,7 +15,7 @@ func testSetup(t *testing.T) (*DB, *AssetStore, *CompanyStore) {
 	t.Helper()
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
+		SkipPGUnavailable(t, err)
 	}
 	return d, d.Assets(), d.Companies()
 }
@@ -649,7 +650,7 @@ func TestQueryByTaskPaging(t *testing.T) {
 
 	const taskID = int64(99998)
 	const n = 60
-	for i := 0; i < n; i++ {
+	for i := range n {
 		id, err := av2.UpsertRootDomain(UpsertRootDomainReq{
 			Domain: fmt.Sprintf("paging-%02d.querybytask.test", i),
 			TaskID: taskID,
@@ -697,7 +698,7 @@ func TestQueryByCompany(t *testing.T) {
 	}
 	defer cleanupCompany(d, companyID)
 
-	cs.AddScope(companyID, []string{"qbc-test.io"}, "test")
+	cs.AddScope(companyID, []string{"qbc-test.io"}, "test", true)
 
 	id, err := av2.UpsertRootDomain(UpsertRootDomainReq{Domain: "qbc-test.io"})
 	if err != nil {
@@ -752,7 +753,7 @@ func TestQueryByCompanyPaging(t *testing.T) {
 	}
 	defer cleanupCompany(d, companyID)
 
-	if added, _, _, errs := cs.AddScope(companyID, []string{"qbc-paging.io"}, "test"); added != 1 {
+	if added, _, _, errs := cs.AddScope(companyID, []string{"qbc-paging.io"}, "test", true); added != 1 {
 		t.Fatalf("AddScope: added=%d, errors=%v", added, errs)
 	}
 
@@ -760,7 +761,7 @@ func TestQueryByCompanyPaging(t *testing.T) {
 	defer d.Exec(`DELETE FROM assets WHERE root_domain = 'qbc-paging.io'`)
 
 	const n = 60
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if _, err := av2.UpsertSubdomain(UpsertSubdomainReq{
 			Domain: fmt.Sprintf("paging-%02d.qbc-paging.io", i),
 		}); err != nil {
@@ -828,7 +829,7 @@ func TestCompanyAttributionAtInsertTime(t *testing.T) {
 	}
 	defer cleanupCompany(d, companyID)
 
-	cs.AddScope(companyID, []string{"insertattr.com"}, "test")
+	cs.AddScope(companyID, []string{"insertattr.com"}, "test", true)
 
 	// Now insert a root domain — should be auto-attributed
 	assetID, err := av2.UpsertRootDomain(UpsertRootDomainReq{Domain: "insertattr.com"})
@@ -879,6 +880,17 @@ func TestMarshalStringArray(t *testing.T) {
 	if got2 != "{}" {
 		t.Errorf("empty: %q", got2)
 	}
+
+	quoted := marshalStringArray([]string{`say "hi"`, `a\b`})
+	if quoted != `{"say \"hi\"","a\\b"}` {
+		t.Errorf("escape: %q", quoted)
+	}
+
+	// A backslash before a quote must not close the element and inject another.
+	injected := marshalStringArray([]string{`x\",evil,\"y`})
+	if strings.Contains(injected, `","evil`) {
+		t.Errorf("backslash-quote split the array: %q", injected)
+	}
 }
 
 // =====================================================================
@@ -897,12 +909,206 @@ func TestNormalizeURL(t *testing.T) {
 		{"https://user@example.com/", "https://example.com"},
 		{"https://u:p@example.com:8443/users/@alice?x=1", "https://example.com:8443/users/@alice?x=1"},
 		{"https://example.com/@me?r=http://a:b@x/", "https://example.com/@me?r=http://a:b@x/"},
+		{"http://user:secret@ex ample.com/a", "http://ex ample.com/a"},
+		// Explicit default ports collapse to bare origins.
+		{"https://Example.COM:443/", "https://example.com"},
+		{"https://example.com:443/api?x=1", "https://example.com/api?x=1"},
+		{"http://example.com:80/", "http://example.com"},
+		{"http://example.com:80/login", "http://example.com/login"},
+		{"https://[::1]:443/", "https://[::1]"},
+		{"http://[2001:db8::1]:80/status", "http://[2001:db8::1]/status"},
+		{"https://[fe80::1%25eth0]:443/x", "https://[fe80::1%25eth0]/x"},
+		{"https://example.com:/api", "https://example.com/api"},
+		{"http://[::1]:/api", "http://[::1]/api"},
+		// Non-default ports stay explicit, including crossed 80/443.
+		{"http://example.com:443/", "http://example.com:443"},
+		{"https://example.com:80/", "https://example.com:80"},
+		{"https://[2001:db8::1]:8443/api", "https://[2001:db8::1]:8443/api"},
+		// Fragment ending in "/" is preserved, and empty-host ports are left alone.
+		{"https://example.com/#a/", "https://example.com/#a/"},
+		{"http://:80/foo", "http://:80/foo"},
 	}
 	for _, tc := range tests {
 		got := normalizeURL(tc.raw)
 		if got != tc.want {
 			t.Errorf("normalizeURL(%q): want %q, got %q", tc.raw, tc.want, got)
 		}
+	}
+}
+
+func TestUpsertDefaultPortDedup(t *testing.T) {
+	d, av2, _ := testSetup(t)
+	defer d.Close()
+	cleanup := func() {
+		d.Exec(`DELETE FROM assets WHERE url LIKE '%defaultport-dedup.example%' OR domain LIKE '%defaultport-dedup.example' OR root_domain = 'defaultport-dedup.example'`)
+	}
+	cleanup()
+	defer cleanup()
+
+	svcExplicit, err := av2.UpsertHTTPService(UpsertHTTPServiceReq{URL: "https://svc.defaultport-dedup.example:443"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcBare, err := av2.UpsertHTTPService(UpsertHTTPServiceReq{URL: "https://svc.defaultport-dedup.example/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svcBare != svcExplicit {
+		t.Fatalf("https service dedup failed: explicit=%d bare=%d", svcExplicit, svcBare)
+	}
+	u, domain, port := storedURLRow(t, d, svcExplicit)
+	if u != "https://svc.defaultport-dedup.example" || domain != "svc.defaultport-dedup.example" || port != 443 {
+		t.Fatalf("stored https service url=%q domain=%q port=%d", u, domain, port)
+	}
+
+	httpExplicit, err := av2.UpsertHTTPService(UpsertHTTPServiceReq{URL: "http://svc.defaultport-dedup.example:80/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpBare, err := av2.UpsertHTTPService(UpsertHTTPServiceReq{URL: "http://svc.defaultport-dedup.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if httpBare != httpExplicit {
+		t.Fatalf("http service dedup failed: explicit=%d bare=%d", httpExplicit, httpBare)
+	}
+	if u, _, port = storedURLRow(t, d, httpExplicit); u != "http://svc.defaultport-dedup.example" || port != 80 {
+		t.Fatalf("stored http service url=%q port=%d", u, port)
+	}
+
+	epExplicit, err := av2.UpsertEndpoint(UpsertEndpointReq{URL: "https://svc.defaultport-dedup.example:443/v1/items", Method: "GET"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	epBare, err := av2.UpsertEndpoint(UpsertEndpointReq{URL: "https://svc.defaultport-dedup.example/v1/items", Method: "GET"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if epBare != epExplicit {
+		t.Fatalf("endpoint dedup failed: explicit=%d bare=%d", epExplicit, epBare)
+	}
+	if u, _, port = storedURLRow(t, d, epExplicit); u != "https://svc.defaultport-dedup.example/v1/items" || port != 443 {
+		t.Fatalf("stored endpoint url=%q port=%d", u, port)
+	}
+
+	// Non-default port must remain a distinct service asset.
+	altPort, err := av2.UpsertHTTPService(UpsertHTTPServiceReq{URL: "https://svc.defaultport-dedup.example:8443"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if altPort == svcExplicit {
+		t.Fatalf("non-default port 8443 collapsed into 443 service %d", svcExplicit)
+	}
+}
+
+func TestExplicitDefaultPortURL(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"https://example.com", "https://example.com:443"},
+		{"https://example.com/api?x=1", "https://example.com:443/api?x=1"},
+		{"http://example.com", "http://example.com:80"},
+		{"https://[::1]/v1", "https://[::1]:443/v1"},
+		{"https://[fe80::1%25eth0]/x", "https://[fe80::1%25eth0]:443/x"},
+		{"https://example.com:8443/api", ""},
+		{"http://example.com:8080", ""},
+		{"ftp://example.com", ""},
+		{"http:///no-host", ""},
+	}
+	for _, tc := range tests {
+		if got := explicitDefaultPortURL(tc.in); got != tc.want {
+			t.Errorf("explicitDefaultPortURL(%q): want %q, got %q", tc.in, tc.want, got)
+		}
+	}
+}
+
+func TestUpsertDefaultPortRekeysLegacyRow(t *testing.T) {
+	d, av2, _ := testSetup(t)
+	defer d.Close()
+	cleanup := func() {
+		d.Exec(`DELETE FROM assets WHERE url LIKE '%legacy-rekey.example%' OR domain LIKE '%legacy-rekey.example' OR root_domain = 'legacy-rekey.example'`)
+	}
+	cleanup()
+	defer cleanup()
+
+	var legacySvcID, legacyEpID int64
+	if err := d.QueryRow(`
+		INSERT INTO assets(type, service_type, url, service_name, domain, port, root_domain, task_ids)
+		VALUES ('service', 'http', 'https://svc.legacy-rekey.example:443', 'HTTPS', 'svc.legacy-rekey.example', 443, 'legacy-rekey.example', '{}')
+		RETURNING id`).Scan(&legacySvcID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`
+		INSERT INTO assets(type, url, method, domain, port, root_domain, task_ids)
+		VALUES ('endpoint', 'https://svc.legacy-rekey.example:443/api', 'GET', 'svc.legacy-rekey.example', 443, 'legacy-rekey.example', '{}')
+		RETURNING id`).Scan(&legacyEpID); err != nil {
+		t.Fatal(err)
+	}
+
+	gotSvc, err := av2.UpsertHTTPService(UpsertHTTPServiceReq{URL: "https://svc.legacy-rekey.example:443"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotSvc != legacySvcID {
+		t.Fatalf("re-ingesting legacy service created %d instead of preserving %d", gotSvc, legacySvcID)
+	}
+	if u, _, port := storedURLRow(t, d, legacySvcID); u != "https://svc.legacy-rekey.example" || port != 443 {
+		t.Fatalf("re-keyed service url=%q port=%d", u, port)
+	}
+
+	gotEp, err := av2.UpsertEndpoint(UpsertEndpointReq{URL: "https://svc.legacy-rekey.example/api", Method: "GET"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotEp != legacyEpID {
+		t.Fatalf("re-ingesting legacy endpoint created %d instead of preserving %d", gotEp, legacyEpID)
+	}
+	if u, _, port := storedURLRow(t, d, legacyEpID); u != "https://svc.legacy-rekey.example/api" || port != 443 {
+		t.Fatalf("re-keyed endpoint url=%q port=%d", u, port)
+	}
+
+	var svcCount, epCount int
+	_ = d.QueryRow(`SELECT count(*) FROM assets WHERE type='service' AND domain='svc.legacy-rekey.example'`).Scan(&svcCount)
+	_ = d.QueryRow(`SELECT count(*) FROM assets WHERE type='endpoint' AND domain='svc.legacy-rekey.example'`).Scan(&epCount)
+	if svcCount != 1 || epCount != 1 {
+		t.Fatalf("expected 1 service and 1 endpoint after legacy rekey, got svc=%d ep=%d", svcCount, epCount)
+	}
+}
+
+func TestRemapArchiveAssetReferencesDedupsMergedAssets(t *testing.T) {
+	tables := map[string]json.RawMessage{
+		"exploration_anchors": json.RawMessage(`[{"node_id":1,"asset_id":10},{"node_id":1,"asset_id":11},{"node_id":2,"asset_id":11}]`),
+		"task_asset_links":    json.RawMessage(`[{"task_id":5,"asset_id":10,"source":"system","source_summary":""},{"task_id":5,"asset_id":11,"source":"manual","source_summary":"scope"}]`),
+		"exploration_nodes":   json.RawMessage(`[{"id":1,"payload":{"asset_ids":[10,11,12]}}]`),
+		"findings":            json.RawMessage(`[{"id":7,"asset_ids":[10,11]}]`),
+	}
+	remapped, err := remapArchiveAssetReferences(tables, map[int64]int64{10: 99, 11: 99})
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchors, err := decodeArchiveRows(remapped["exploration_anchors"])
+	if err != nil || len(anchors) != 2 {
+		t.Fatalf("expected 2 deduplicated anchors, got %d (err=%v): %s", len(anchors), err, remapped["exploration_anchors"])
+	}
+	links, err := decodeArchiveRows(remapped["task_asset_links"])
+	if err != nil || len(links) != 1 || links[0]["source"] != "manual" {
+		t.Fatalf("expected 1 deduplicated task_asset_link preserving manual provenance, got %s (err=%v)", remapped["task_asset_links"], err)
+	}
+	nodes, err := decodeArchiveRows(remapped["exploration_nodes"])
+	if err != nil || len(nodes) != 1 {
+		t.Fatalf("decode nodes: %v", err)
+	}
+	payload := nodes[0]["payload"].(map[string]any)
+	if ids := payload["asset_ids"].([]any); len(ids) != 2 {
+		t.Fatalf("expected 2 deduplicated node asset_ids, got %#v", ids)
+	}
+	findings, err := decodeArchiveRows(remapped["findings"])
+	if err != nil || len(findings) != 1 {
+		t.Fatalf("decode findings: %v", err)
+	}
+	if ids := findings[0]["asset_ids"].([]any); len(ids) != 1 {
+		t.Fatalf("expected 1 deduplicated finding asset_id, got %#v", ids)
 	}
 }
 
@@ -1048,7 +1254,7 @@ func TestAssetPaginationUsesStableIDTieBreaker(t *testing.T) {
 	marker := fmt.Sprintf("stable-page-%d", stamp)
 	sharedSeen := time.Date(2026, time.August, 21, 9, 0, 0, 0, time.UTC)
 	ids := make([]int64, 0, 5)
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		var id int64
 		domain := fmt.Sprintf("%s-%d.invalid", marker, i)
 		if err := d.QueryRow(`INSERT INTO assets(type,domain,root_domain,task_ids,last_seen)
@@ -1132,6 +1338,7 @@ func TestAssetIPRejectsHostname(t *testing.T) {
 		t.Fatalf("empty ip rejected: %v", err)
 	}
 	deleteAsset(d, id)
+	_, _ = d.Exec(`DELETE FROM assets WHERE domain IN ('ip-guard.example.com','example.com')`)
 	id, err = av2.UpsertIP(UpsertIPReq{IP: "203.0.113.7"})
 	if err != nil {
 		t.Fatalf("valid ip rejected: %v", err)
@@ -1185,7 +1392,7 @@ func TestQueryDSLInScopeMembership(t *testing.T) {
 		{src.ID, "root_domain", srcRoot, ""},
 		{task.ID, "ip", "", "198.51.100.0/24"},
 	} {
-		if err := assets.upsertTaskScope(TaskScope{TaskID: sc.tid, Kind: sc.kind, Domain: sc.dom, Net: sc.net}); err != nil {
+		if err := assets.upsertTaskScope(TaskScope{TaskID: sc.tid, Kind: sc.kind, Domain: sc.dom, Net: sc.net, ApprovedByOperator: true}); err != nil {
 			t.Fatalf("seed scope: %v", err)
 		}
 	}

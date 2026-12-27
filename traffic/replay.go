@@ -3,8 +3,10 @@ package traffic
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -13,7 +15,10 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 // Replay sends an edited HTTP request through the local recording proxy, so the
@@ -28,7 +33,60 @@ const (
 	maxReplayResponse = 2 * 1024 * 1024
 	// maxReplayHeaders bounds the number of request header lines.
 	maxReplayHeaders = 200
+	// replayNonceHeader is the internal header Replay attaches when ApplyRules
+	// is false (the default). The capture proxy strips it unconditionally
+	// before forwarding and bypasses rewrite rules only when the value matches
+	// a live registered nonce.
+	replayNonceHeader = "X-ARTEX-Replay-Nonce"
 )
+
+// replayNonces holds live single-use nonces for in-flight Replay calls that
+// bypass capture rewrite rules (ApplyRules == false).
+var replayNonces struct {
+	mu   sync.Mutex
+	live map[string]struct{}
+}
+
+func registerReplayNonce() (string, error) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("replay nonce: %w", err)
+	}
+	nonce := hex.EncodeToString(raw[:])
+	replayNonces.mu.Lock()
+	if replayNonces.live == nil {
+		replayNonces.live = map[string]struct{}{}
+	}
+	replayNonces.live[nonce] = struct{}{}
+	replayNonces.mu.Unlock()
+	return nonce, nil
+}
+
+func deleteReplayNonce(nonce string) {
+	replayNonces.mu.Lock()
+	delete(replayNonces.live, nonce)
+	replayNonces.mu.Unlock()
+}
+
+func consumeReplayNonce(nonce string) bool {
+	if nonce == "" {
+		return false
+	}
+	replayNonces.mu.Lock()
+	_, ok := replayNonces.live[nonce]
+	if ok {
+		delete(replayNonces.live, nonce)
+	}
+	replayNonces.mu.Unlock()
+	return ok
+}
+
+func replayNonceCount() int {
+	replayNonces.mu.Lock()
+	n := len(replayNonces.live)
+	replayNonces.mu.Unlock()
+	return n
+}
 
 // ErrReplayInvalid marks a replay request rejected before anything is sent.
 var ErrReplayInvalid = errors.New("invalid replay request")
@@ -45,10 +103,11 @@ type ReplayHeader struct {
 
 // ReplayRequest is the edited request to send.
 type ReplayRequest struct {
-	Method  string
-	URL     string
-	Headers []ReplayHeader
-	Body    []byte
+	Method     string
+	URL        string
+	Headers    []ReplayHeader
+	Body       []byte
+	ApplyRules bool
 }
 
 // ReplayResult is the response as received by the client side of the proxy.
@@ -58,7 +117,7 @@ type ReplayResult struct {
 	Headers    []ReplayHeader
 	Raw        string // status line, headers and (possibly truncated) body
 	DurationMS int64
-	Truncated  bool // the body exceeded maxReplayResponse and was cut
+	Truncated  bool // the body exceeded maxReplayResponse, or only its start could be decoded
 	// Recorded reports whether the proxy records this exchange: false for an
 	// https host the proxy tunnels without interception (passthrough).
 	Recorded bool
@@ -78,6 +137,7 @@ var replayDropped = map[string]bool{
 	"Te":                  true,
 	"Trailer":             true,
 	"Expect":              true,
+	http.CanonicalHeaderKey(replayNonceHeader): true,
 }
 
 // replayRecorded reports whether the proxy records a request to scheme://host:
@@ -86,29 +146,11 @@ func (t *Traffic) replayRecorded(scheme, host string) bool {
 	if scheme != "https" {
 		return true
 	}
-	_, tunneled := t.pass.Load(hostOnly(host))
-	return !tunneled
+	return !t.tunneling(hostOnly(host))
 }
 
 func replayInvalid(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrReplayInvalid, fmt.Sprintf(format, args...))
-}
-
-// validHeaderName reports whether name is an RFC 9110 field name (a token).
-func validHeaderName(name string) bool {
-	if name == "" {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		switch {
-		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
-		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
-		default:
-			return false
-		}
-	}
-	return true
 }
 
 // Replay sends req through the recording proxy and returns the response. The
@@ -124,7 +166,7 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 	if method == "" || strings.EqualFold(method, http.MethodConnect) {
 		return ReplayResult{}, replayInvalid("method must be set and cannot be CONNECT")
 	}
-	if !validHeaderName(method) {
+	if !httpguts.ValidHeaderFieldName(method) {
 		return ReplayResult{}, replayInvalid("method %q is not a valid token", method)
 	}
 	target, err := url.Parse(strings.TrimSpace(req.URL))
@@ -153,7 +195,7 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 		if http.CanonicalHeaderKey(strings.TrimSpace(h.Name)) != "Connection" {
 			continue
 		}
-		for _, token := range strings.Split(h.Value, ",") {
+		for token := range strings.SplitSeq(h.Value, ",") {
 			if token = strings.TrimSpace(token); token != "" {
 				connectionNamed[http.CanonicalHeaderKey(token)] = true
 			}
@@ -164,7 +206,7 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 	host := ""
 	for _, h := range req.Headers {
 		name := strings.TrimSpace(h.Name)
-		if !validHeaderName(name) {
+		if !httpguts.ValidHeaderFieldName(name) {
 			return ReplayResult{}, replayInvalid("invalid header name %q", h.Name)
 		}
 		if strings.ContainsAny(h.Value, "\r\n\x00") {
@@ -218,6 +260,15 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 		httpReq.Host = host
 	}
 
+	if !req.ApplyRules && t.replayRecorded(target.Scheme, target.Host) {
+		nonce, err := registerReplayNonce()
+		if err != nil {
+			return ReplayResult{}, err
+		}
+		defer deleteReplayNonce(nonce)
+		httpReq.Header.Set(replayNonceHeader, nonce)
+	}
+
 	start := time.Now()
 	resp, err := client.Do(httpReq)
 	if err != nil {
@@ -240,6 +291,12 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 		for _, v := range resp.Header[k] {
 			res.Headers = append(res.Headers, ReplayHeader{Name: k, Value: v})
 		}
+	}
+	// A replayed Accept-Encoding makes the target compress its answer. Decode it
+	// for display; the headers stay as received.
+	if decoded, complete, ok := decodeBodyFull(resp.Header, bytes.NewReader(data), maxReplayResponse); ok && len(data) > 0 {
+		res.Truncated = !complete
+		data = decoded
 	}
 	if len(data) > maxReplayResponse {
 		data = data[:maxReplayResponse]

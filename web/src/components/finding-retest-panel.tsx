@@ -4,6 +4,7 @@ import * as React from "react";
 
 import Link from "next/link";
 
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RotateCcwIcon } from "lucide-react";
 
 import { FindingRetestDialog } from "@/components/finding-retest-dialog";
@@ -15,17 +16,20 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
+import { POLL, refreshQueries, writeQueryData } from "@/lib/query/client";
+import { queryKeys } from "@/lib/query/keys";
 import type { FindingRetest } from "@/lib/types";
 
 const statusLabels = {
-  pending: "Waiting to start",
-  running: "Retesting",
-  completed: "Completed",
-  failed: "Retest failed",
-  stopped: "Stopped",
+  pending: t("Waiting to start"),
+  running: t("Retesting"),
+  completed: t("Completed"),
+  failed: t("Retest failed"),
+  stopped: t("Stopped"),
 };
-const verdictLabels = { reproduced: "Still reproducible", fixed: "Fixed", inconclusive: "Inconclusive" };
+const verdictLabels = { reproduced: t("Still reproducible"), fixed: t("Fixed"), inconclusive: t("Inconclusive") };
 
 function active(r: FindingRetest) {
   return r.status === "pending" || r.status === "running";
@@ -42,41 +46,27 @@ export function FindingRetestPanel({
   readOnly?: boolean;
   onCompleted?: () => void;
 }) {
-  const [items, setItems] = React.useState<FindingRetest[] | null>(null);
-  const [error, setError] = React.useState("");
   const [open, setOpen] = React.useState(false);
-  const requestSeq = React.useRef(0);
-  const previousItems = React.useRef<FindingRetest[]>([]);
-
-  const load = React.useCallback(async () => {
-    const seq = ++requestSeq.current;
-    try {
-      const rows = await api.findingRetests(findingId);
-      if (seq !== requestSeq.current) return;
-      const completed = previousItems.current.some(
-        (item) => active(item) && rows.some((row) => row.id === item.id && !active(row)),
-      );
-      previousItems.current = rows;
-      setItems(rows);
-      setError("");
-      if (completed) onCompleted?.();
-    } catch (e) {
-      if (seq === requestSeq.current) setError((e as Error).message);
+  const queryClient = useQueryClient();
+  const retestsKey = queryKeys.findingRetests(findingId);
+  const retests = useQuery({
+    queryKey: retestsKey,
+    queryFn: () => api.findingRetests(findingId),
+    refetchInterval: (query) => (query.state.status !== "error" && query.state.data?.some(active) ? 3000 : false),
+    ...POLL,
+  });
+  const items = retests.data ?? null;
+  const error = retests.isError ? retests.error.message : "";
+  const watching = React.useRef(new Set<number>());
+  React.useEffect(() => {
+    if (!items) return;
+    let completed = false;
+    for (const item of items) {
+      if (active(item)) watching.current.add(item.id);
+      else if (watching.current.delete(item.id)) completed = true;
     }
-  }, [findingId, onCompleted]);
-
-  React.useEffect(() => {
-    void load();
-    return () => {
-      requestSeq.current++;
-    };
-  }, [load]);
-
-  React.useEffect(() => {
-    if (error || !items?.some(active)) return;
-    const timer = setTimeout(() => void load(), 3000);
-    return () => clearTimeout(timer);
-  }, [error, items, load]);
+    if (completed) onCompleted?.();
+  }, [items, onCompleted]);
 
   const running = items?.find(active);
 
@@ -84,21 +74,23 @@ export function FindingRetestPanel({
     <Card>
       <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
         <div className="flex flex-col gap-1.5">
-          <CardTitle>Vulnerability retest</CardTitle>
-          <CardDescription>Verifies the current state in a separate session, keeping each retest's verdict and evidence.</CardDescription>
+          <CardTitle>{t("Vulnerability retest")}</CardTitle>
+          <CardDescription>
+            {t("Verifies the current state in a separate session, keeping each retest's verdict and evidence.")}
+          </CardDescription>
         </div>
         {running?.conversation_id != null ? (
           <Button asChild variant="outline" size="sm">
-            <Link href={`/chat?c=${running.conversation_id}`} title="View the running retest session">
+            <Link href={`/chat?c=${running.conversation_id}`} title={t("View the running retest session")}>
               <Spinner data-icon="inline-start" aria-hidden="true" />
-              Retesting
+              {t("Retesting")}
             </Link>
           </Button>
         ) : null}
         {!running && !readOnly ? (
           <Button size="sm" onClick={() => setOpen(true)} disabled={items === null || !!error}>
             <RotateCcwIcon data-icon="inline-start" />
-            Start retest
+            {t("Start retest")}
           </Button>
         ) : null}
       </CardHeader>
@@ -106,9 +98,9 @@ export function FindingRetestPanel({
         {error ? (
           <Alert variant="destructive">
             <AlertDescription>
-              Failed to load retest records: {error}
-              <Button variant="outline" size="sm" onClick={() => void load()}>
-                Retry
+              {t("Failed to load retest records: {error}", { error })}
+              <Button variant="outline" size="sm" onClick={() => void retests.refetch()}>
+                {t("Retry")}
               </Button>
             </AlertDescription>
           </Alert>
@@ -117,8 +109,10 @@ export function FindingRetestPanel({
         {!error && items?.length === 0 ? (
           <Empty>
             <EmptyHeader>
-              <EmptyTitle>No retest records</EmptyTitle>
-              <EmptyDescription>Once the fix is deployed, start a retest to compare new and old evidence.</EmptyDescription>
+              <EmptyTitle>{t("No retest records")}</EmptyTitle>
+              <EmptyDescription>
+                {t("Once the fix is deployed, start a retest to compare new and old evidence.")}
+              </EmptyDescription>
             </EmptyHeader>
           </Empty>
         ) : null}
@@ -134,14 +128,14 @@ export function FindingRetestPanel({
                       : statusLabels[item.status]}
                   </Badge>
                   <span className="text-muted-foreground text-xs">
-                    #{item.id} · {new Date(item.created_at).toLocaleString("zh-CN")}
+                    #{item.id} · {new Date(item.created_at).toLocaleString(intlLocale)}
                   </span>
                   {item.conversation_id != null ? (
-                    <Button asChild variant="ghost" size="sm" className="ml-auto">
-                      <Link href={`/chat?c=${item.conversation_id}`}>View session</Link>
+                    <Button asChild variant="ghost" size="sm" className="ms-auto">
+                      <Link href={`/chat?c=${item.conversation_id}`}>{t("View session")}</Link>
                     </Button>
                   ) : (
-                    <span className="text-muted-foreground text-xs">Conversation deleted</span>
+                    <span className="text-muted-foreground text-xs">{t("Conversation deleted")}</span>
                   )}
                 </div>
                 {item.status === "completed" && item.summary ? (
@@ -152,12 +146,12 @@ export function FindingRetestPanel({
                 ) : null}
                 {item.notes ? (
                   <p className="whitespace-pre-wrap break-words text-muted-foreground text-xs">
-                    Notes: {item.notes}
+                    {t("Notes: {notes}", { notes: item.notes })}
                   </p>
                 ) : null}
                 {item.status === "completed" && item.evidence ? (
                   <details className="min-w-0">
-                    <summary className="cursor-pointer text-sm">Retest evidence</summary>
+                    <summary className="cursor-pointer text-sm">{t("Retest evidence")}</summary>
                     <div className="mt-3 overflow-x-auto">
                       <Markdown text={item.evidence} />
                     </div>
@@ -172,13 +166,14 @@ export function FindingRetestPanel({
           findingId={findingId}
           findingName={findingName}
           onClose={() => setOpen(false)}
-          onStarted={(retest) => {
-            requestSeq.current++;
-            const rows = [retest, ...previousItems.current.filter((item) => item.id !== retest.id)];
-            previousItems.current = rows;
-            setItems(rows);
-            setError("");
-            void load();
+          onStarted={async (retest) => {
+            watching.current.add(retest.id);
+            await queryClient.cancelQueries({ queryKey: retestsKey });
+            void writeQueryData<FindingRetest[]>(queryClient, retestsKey, (rows = []) => [
+              retest,
+              ...rows.filter((item) => item.id !== retest.id),
+            ]);
+            void refreshQueries(queryClient, { queryKey: retestsKey });
           }}
         />
       ) : null}

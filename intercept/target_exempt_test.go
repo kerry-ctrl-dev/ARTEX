@@ -1,6 +1,7 @@
 package intercept
 
 import (
+	"net/netip"
 	"slices"
 	"testing"
 
@@ -23,12 +24,36 @@ func TestValidateExemptionHost(t *testing.T) {
 		"169.254.169.254", "169.254.170.2", "169.254.0.1", "fe80::1", "fe80::1%eth0", // link-local, metadata
 		"::ffff:169.254.169.254",           // the same address, IPv4-mapped
 		"fd00:ec2::254", "100.100.100.200", // metadata outside link-local
+		"192.0.0.192", "fd00:42::42", "fd00:ec2::1", // read from managementnet
 		"127.0.0.1", "127.8.8.8", "::1", "::ffff:127.0.0.1", // loopback
 		"0.0.0.0", "::", // unspecified
 		"224.0.0.1", "239.255.255.250", "ff02::1", "ff05::2", // multicast
 	} {
 		if err := ValidateExemptionHost(host); err == nil {
 			t.Errorf("%s accepted, want it refused", host)
+		}
+	}
+}
+
+// 0.0.0.0/8 is "this network" (RFC 1122, RFC 6890): never a public host, and
+// some stacks connect 0.x.y.z to the local host. It is never exempt as a
+// literal and counts as non-public, so it voids an exemption on a name and is
+// refused by the model URL guard. The neighbouring 1.0.0.0/8 stays public.
+func TestThisNetworkIsNonPublic(t *testing.T) {
+	for _, host := range []string{"0.0.0.1", "0.1.2.3", "0.255.255.255", "::ffff:0.0.0.1"} {
+		if err := ValidateExemptionHost(host); err == nil {
+			t.Errorf("ValidateExemptionHost(%s) accepted, want it refused", host)
+		}
+		if !IsNonPublicAddr(netip.MustParseAddr(host)) {
+			t.Errorf("IsNonPublicAddr(%s) = false, want true", host)
+		}
+		if !voidsExemption(host) {
+			t.Errorf("voidsExemption(%s) = false, want true", host)
+		}
+	}
+	for _, host := range []string{"1.0.0.1", "1.1.1.1"} {
+		if IsNonPublicAddr(netip.MustParseAddr(host)) || ValidateExemptionHost(host) != nil {
+			t.Errorf("%s counted as non-public", host)
 		}
 	}
 }

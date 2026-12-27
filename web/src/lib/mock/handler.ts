@@ -2,6 +2,7 @@
 // Unmatched routes always return safe defaults ([] / {} / {ok:true}) so no page ever crashes.
 // Only entered via the http() short-circuit in api.ts when NEXT_PUBLIC_MOCK=1.
 
+import { ApiError } from "../api-fetch";
 import {
   classifyCompanyScopeLine,
   companyScopeRuleError,
@@ -21,6 +22,7 @@ import type {
   FindingTraffic,
   FindingTrafficBinding,
   IntentAsset,
+  NotificationFilter,
   ScopeRow,
   Task,
   TaskArchive,
@@ -43,8 +45,35 @@ const mockInterceptHistory = structuredClone(D.interceptHistory);
 const mockInterceptPending = structuredClone(D.interceptPending);
 const mockInterceptDetails = structuredClone(D.interceptDetails);
 const mockTasks = structuredClone(D.tasks);
+
+export function getMockTargetGatePosture(
+  tasks: readonly (Pick<Task, "status" | "target_gate" | "turbo"> & { target_gate_opt_out?: boolean })[],
+) {
+  let ungated = 0;
+  let explicitOptOut = 0;
+  let turbo = 0;
+  for (const task of tasks) {
+    if (task.status === "done" || task.status === "failed" || task.status === "timeout") continue;
+    if (typeof task.target_gate !== "boolean" || typeof task.target_gate_opt_out !== "boolean") {
+      throw new Error("Unknown target gate state in mock task");
+    }
+    if (!task.target_gate) {
+      ungated++;
+      if (task.target_gate_opt_out) explicitOptOut++;
+    }
+    // Turbo is counted on its own: a Turbo task with the gate on is in neither count above.
+    if (task.turbo === true) turbo++;
+  }
+  return {
+    ungated_unfinished_tasks: ungated,
+    explicit_opt_out_tasks: explicitOptOut,
+    turbo_unfinished_tasks: turbo,
+    observed_at: new Date().toISOString(),
+  };
+}
 const mockFindings = structuredClone(D.findings);
 const mockLLMRecords = structuredClone(D.llmRecords);
+const mockProfileTimeouts = new Map(D.llmProfiles.map((p) => [Number(p.id), p.request_timeout_seconds ?? 0]));
 const mockTaskTemplates = structuredClone(D.taskTemplates);
 const mockTaskCategories = structuredClone(D.taskCategories);
 const mockConversations = structuredClone(D.conversations);
@@ -66,7 +95,9 @@ interface MockBindingSeed {
 // Preset traffic evidence per finding (finding id → bound captures). Requests are chosen to match the finding semantics,
 // so the "Related traffic" section of the demo detail page looks realistic.
 const mockFindingTrafficSeeds: Record<string, MockBindingSeed[]> = {
-  "f-1": [{ traffic_id: "x-2", role: "proof", note: "q parameter injection payload; the response echoes the MSSQL error." }],
+  "f-1": [
+    { traffic_id: "x-2", role: "proof", note: "q parameter injection payload; the response echoes the MSSQL error." },
+  ],
   "f-2": [
     { traffic_id: "x-8", role: "baseline", note: "Own order id=1001, as a normal baseline." },
     { traffic_id: "x-9", role: "proof", note: "Changing id=1002 reads another user's order without authorization." },
@@ -178,7 +209,8 @@ function advanceMockRetests() {
     if (Date.now() - Date.parse(retest.created_at) < 15000) continue;
     retest.status = "completed";
     retest.verdict = "inconclusive";
-    retest.summary = "The demo environment did not run real verification, so the finding's current status cannot be confirmed.";
+    retest.summary =
+      "The demo environment did not run real verification, so the finding's current status cannot be confirmed.";
     retest.evidence =
       "### Demo record\n\nLinked to the original finding. This environment has no real Agent connected and sent no requests to the target; run the retest in a real deployment.";
     retest.finished_at = new Date().toISOString();
@@ -216,6 +248,7 @@ const mockTaskArchives: MockTaskArchive[] = [];
 let nextMockTaskArchiveID = 1;
 const mockTaskAssetIDs = new Map(D.tasks.map((task, index) => [task.id, index + 1]));
 const mockTaskScopes = new Map<string, TaskScopeRow[]>();
+const mockDreamerSettings = new Map<string, { enabled: boolean; revision: string }>();
 type MockTaskAssetSource = Pick<Asset, "task_source" | "task_source_summary" | "task_source_node_id">;
 const mockTaskAssetSources = new Map<string, MockTaskAssetSource>();
 let nextMockTaskAssetID = D.tasks.length + 1;
@@ -275,7 +308,8 @@ function mockArchiveTask(taskID: string): MockTaskArchive {
           (archive.state === "archive_queued" || archive.state === "archiving"),
       ),
   );
-  if (dependent) throw new Error(`The task is directly inherited by unarchived task #${dependent.id} and cannot be archived yet`);
+  if (dependent)
+    throw new Error(`The task is directly inherited by unarchived task #${dependent.id} and cannot be archived yet`);
 
   const numericTaskID = mockArchiveTaskID(taskID);
   const assetIDs = mockAssets.filter((asset) => asset.task_ids.includes(numericTaskID)).map((asset) => asset.id);
@@ -358,7 +392,8 @@ function mockArchiveTask(taskID: string): MockTaskArchive {
 }
 
 function mockRestoreArchive(archive: MockTaskArchive): void {
-  if (archive.state !== "ready" && archive.state !== "restore_failed") throw new Error("the archive's current state cannot be restored");
+  if (archive.state !== "ready" && archive.state !== "restore_failed")
+    throw new Error("the archive's current state cannot be restored");
   archive.state = "restore_queued";
   archive.phase = "Waiting to restore";
   archive.progress = 0;
@@ -392,11 +427,13 @@ function mockRestoreArchive(archive: MockTaskArchive): void {
 }
 
 function mockDeleteArchive(archive: MockTaskArchive): void {
-  if (archive.state !== "ready" && archive.state !== "delete_failed") throw new Error("the archive's current state does not allow permanent deletion");
+  if (archive.state !== "ready" && archive.state !== "delete_failed")
+    throw new Error("the archive's current state does not allow permanent deletion");
   const dependent = mockTaskArchives.find(
     (candidate) => candidate.id !== archive.id && candidate.source_task_ids.includes(archive.task_id),
   );
-  if (dependent) throw new Error(`The archive is still depended on by task #${dependent.task_id} and cannot be permanently deleted`);
+  if (dependent)
+    throw new Error(`The archive is still depended on by task #${dependent.task_id} and cannot be permanently deleted`);
   archive.state = "delete_queued";
   archive.phase = "Waiting for permanent deletion";
   archive.progress = 0;
@@ -471,6 +508,8 @@ function mockFilterFindings(q: URLSearchParams): (typeof mockFindings)[number][]
   const taskID = q.get("task_id");
   if (severity) list = list.filter((finding) => finding.severity === severity);
   if (status) list = list.filter((finding) => finding.status === status);
+  const reportState = q.get("report_state");
+  if (reportState) list = list.filter((finding) => (finding.report_state ?? "none") === reportState);
   if (vulnclass) list = list.filter((finding) => finding.vulnclass === vulnclass);
   if (taskID === "__unassigned__") list = list.filter((finding) => !finding.task_id);
   else if (taskID) list = list.filter((finding) => finding.task_id === taskID);
@@ -1022,7 +1061,12 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         label: finding.name || finding.vulnclass,
         description: `${finding.severity} · ${finding.summary}`,
       })),
-      ...D.companies.map((company) => ({ kind: "company", id: company.id, label: company.name, description: "company" })),
+      ...D.companies.map((company) => ({
+        kind: "company",
+        id: company.id,
+        label: company.name,
+        description: "company",
+      })),
       ...D.assets.map((asset) => ({
         kind: asset.type,
         id: asset.id,
@@ -1058,6 +1102,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/auth/status") return { initialized: true };
   if (path === "/auth/login" || path === "/auth/init") return { token: "mock-demo" };
   if (path === "/auth/change-password") return { ok: true };
+  if (path === "/target-gate/posture" && m === "GET") return getMockTargetGatePosture(mockTasks);
 
   // ── task cold archives ──
   if (path === "/task-archives" && m === "GET") {
@@ -1179,7 +1224,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const categoryID = typeof b.category_id === "number" ? b.category_id : undefined;
     const category = categoryID === undefined ? undefined : mockTaskCategories.find((item) => item.id === categoryID);
     if (categoryID !== undefined && !category) throw new Error("task category not found");
-    const created: Task = {
+    const requestedTargetGate = typeof b.target_gate === "boolean" ? b.target_gate : undefined;
+    const hasScope = companyIDs.length > 0 || (Array.isArray(b.intercept_rules) && b.intercept_rules.length > 0);
+    const created: Task & { target_gate_opt_out?: boolean } = {
       id,
       name: String(b.name ?? ""),
       category_id: category?.id,
@@ -1187,6 +1234,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       description: String(b.description ?? "New task"),
       goal: String(b.goal ?? ""),
       status: "created",
+      target_gate: requestedTargetGate ?? hasScope,
+      target_gate_opt_out: requestedTargetGate === false,
+      turbo: b.turbo !== false,
       created_at: now.toISOString(),
       created_unix: Math.floor(now.getTime() / 1000),
       paused: false,
@@ -1358,6 +1408,11 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const task = mockTasks.find((item) => item.id === seg[1]);
     if (!task) throw new Error("task not found");
     if (typeof b.name === "string") task.name = b.name.trim();
+    if (typeof b.target_gate === "boolean") {
+      task.target_gate = b.target_gate;
+      task.target_gate_opt_out = !b.target_gate;
+    }
+    if (typeof b.turbo === "boolean") task.turbo = b.turbo;
     if (typeof b.pinned === "boolean") {
       task.pinned = b.pinned;
       task.pinned_at = b.pinned ? (task.pinned_at ?? new Date().toISOString()) : null;
@@ -1416,6 +1471,18 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       findings_deleted: findingsDeleted,
       llm_records_deleted: llmRecordsDeleted,
     };
+  }
+  if (seg[0] === "tasks" && seg[2] === "dreamer" && seg[3] === "settings" && (m === "GET" || m === "PUT")) {
+    let current = mockDreamerSettings.get(seg[1]) ?? { enabled: false, revision: "0" };
+    if (m === "PUT") {
+      if (typeof b.enabled !== "boolean" || typeof b.revision !== "string") throw new ApiError("Invalid settings", 400);
+      if (current.enabled !== b.enabled) {
+        if (current.revision !== b.revision) throw new ApiError("Dreamer settings changed", 409);
+        current = { enabled: b.enabled, revision: String(Number(current.revision) + 1) };
+        mockDreamerSettings.set(seg[1], current);
+      }
+    }
+    return { ...current, passes_today: 0, input_tokens: 0, output_tokens: 0 };
   }
   if (seg[0] === "tasks" && seg[2] === "llm" && m === "PUT") {
     const ids = [...((b.llm_profile_ids as number[] | undefined) ?? [])];
@@ -1518,6 +1585,31 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
 
   // ── Coverage / coverage graph / asset links (per task) ──
   if (seg[0] === "tasks" && seg[2] === "coverage" && seg.length === 3) return D.coverage;
+  if (seg[0] === "tasks" && seg[2] === "coverage" && seg[3] === "frontier" && seg.length === 4) {
+    return {
+      task_mode: "goal",
+      coverage_risk_classes: [],
+      counts_by_state: {},
+      open_count: 0,
+      total_count: 0,
+      top_uncovered: [],
+    };
+  }
+  if (seg[0] === "tasks" && seg[2] === "coverage" && seg[3] === "waive" && seg.length === 4 && m === "POST") {
+    return {
+      waived: 0,
+      frontier: {
+        task_mode: "goal",
+        coverage_risk_classes: [],
+        counts_by_state: {},
+        open_count: 0,
+        total_count: 0,
+        top_uncovered: [],
+      },
+    };
+  }
+  if (seg[0] === "tasks" && seg[2] === "dreamer" && seg[3] === "candidates" && m === "GET")
+    return { items: [], next_before: "" };
   if (seg[0] === "tasks" && seg[2] === "coverage-graph") return D.coverageGraph;
   if (seg[0] === "tasks" && seg[2] === "asset-refs") return D.assetRefsFor(Number(q.get("asset_id") ?? 0));
 
@@ -1534,6 +1626,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       task_id: mockTaskAssetID(seg[1]) ?? Number(seg[1]),
       kind,
       source: "manual",
+      approved_by_operator: true,
     };
     if (kind === "root_domain" || kind === "subdomain") row.domain = value;
     else if (kind === "ip" || kind === "cidr") row.net = value;
@@ -1613,6 +1706,25 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     };
 
   // ── Workspace file manager (demo: static sample tree; writes/creates/deletes hit the {ok:true} write fallback below) ──
+  // Empty notification fixtures keep the settings tabs usable in mock navigation tests.
+  if (path === "/notify/meta")
+    return {
+      kinds: [],
+      enabled: false,
+      public_base_url: "",
+      digest_interval_min: "10",
+      defaults: { digest_interval_min: 10 },
+      stats: { channels: 0, channels_on: 0, pending: 0, failed: 0, sent_today: 0, backlog_age_ms: 0 },
+    };
+  if (seg[0] === "notify" && seg[1] === "channels" && (m === "POST" || m === "PATCH")) {
+    const filter = b.filter as Partial<NotificationFilter> | undefined;
+    for (const key of ["task_ids", "asset_ids"] as const) {
+      const bad = filter?.[key]?.find((id) => id <= 0);
+      if (bad !== undefined) throw new ApiError(`invalid ${key} entry ${bad}; IDs must be positive integers`, 400);
+    }
+  }
+  if (path === "/notify/channels") return { channels: [] };
+  if (path === "/notify/deliveries") return { deliveries: [], total: 0, page: 1, page_size: 50 };
   if (path === "/workspace/list") return D.workspaceList(q.get("path") ?? "");
   if (path === "/workspace/read") return D.workspaceRead(q.get("path") ?? "");
 
@@ -1657,7 +1769,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       const rules: CompanyScopeRule[] = b.scope.map((candidate, index) => {
         if (typeof candidate === "string") {
           const issue = classifyCompanyScopeLine(candidate, index + 1);
-          if (!issue.rule || issue.error) throw new Error(`Scope entry ${index + 1} is invalid: ${issue.error ?? "unrecognized"}`);
+          if (!issue.rule || issue.error)
+            throw new Error(`Scope entry ${index + 1} is invalid: ${issue.error ?? "unrecognized"}`);
           return issue.rule;
         }
         const item = candidate as { kind?: unknown; value?: unknown };
@@ -1689,6 +1802,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
           kind: rule.kind === "domain" ? "root_domain" : rule.kind,
           source: "manual",
           reason: "manually added by the user on the test assets page",
+          approved_by_operator: true,
         };
         if (rule.kind === "domain") scope.domain = normalized;
         else if (rule.kind === "ip") scope.net = `${normalized}/${normalized.includes(":") ? 128 : 32}`;
@@ -1737,7 +1851,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     }
     const ids = [...new Set(Array.isArray(b.asset_ids) ? b.asset_ids.map(Number) : [])];
     const sourceSummary = String(b.source_summary ?? "").trim();
-    if (ids.length === 0 || ids.length > 100 || !sourceSummary) throw new Error("select assets and fill in the source note");
+    if (ids.length === 0 || ids.length > 100 || !sourceSummary)
+      throw new Error("select assets and fill in the source note");
     const requestedAssets = ids.map((id) => mockAssets.find((asset) => asset.id === id));
     if (requestedAssets.some((asset) => !asset)) throw new Error("asset not found");
     const mutation: TaskAssetMutation = { requested: ids.length, attached: 0, existing: 0 };
@@ -1769,11 +1884,17 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     let mappings: Array<{ intentID: string; assetID: number; summary: string }> = [];
     if (seg[1] === "t-acme-web") {
       mappings = [
-        { intentID: "i3", assetID: 6, summary: "The admin feature enumeration intent was selected from the preceding subdomain finding" },
+        {
+          intentID: "i3",
+          assetID: 6,
+          summary: "The admin feature enumeration intent was selected from the preceding subdomain finding",
+        },
         { intentID: "i5", assetID: 3, summary: "The order API testing intent was selected from the API task goal" },
       ];
     } else if (seg[1] === "t-acme-api") {
-      mappings = [{ intentID: "i5", assetID: 3, summary: "The order API testing intent was selected from the API task goal" }];
+      mappings = [
+        { intentID: "i5", assetID: 3, summary: "The order API testing intent was selected from the API task goal" },
+      ];
     }
     const sourceTaskID = mockTaskAssetID(seg[1]) ?? 0;
     const assets: IntentAsset[] = mappings.flatMap((mapping) => {
@@ -1822,7 +1943,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     if (!company) throw new Error("company not found");
     const reset = b.reset === true;
     const scopeResult = mockScopeRows(company.id, b.scope, reset ? [] : (company.scope ?? []));
-    if (reset && scopeResult.invalid > 0) throw new Error("company scope contains invalid rules; the original scope was not overwritten");
+    if (reset && scopeResult.invalid > 0)
+      throw new Error("company scope contains invalid rules; the original scope was not overwritten");
     company.scope = reset ? scopeResult.rows : [...(company.scope ?? []), ...scopeResult.rows];
     return { added: scopeResult.rows.length, skipped: scopeResult.skipped, invalid: scopeResult.invalid };
   }
@@ -1866,6 +1988,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return {
       total: mockFindings.length,
       pending: mockFindings.filter((f) => f.status === "pending").length,
+      submitted: mockFindings.filter((f) => (f.report_state ?? "none") === "submitted").length,
+      accepted: mockFindings.filter((f) => f.report_state === "accepted").length,
       critical: mockFindings.filter((f) => f.severity === "critical").length,
       high: mockFindings.filter((f) => f.severity === "high").length,
       medium: mockFindings.filter((f) => f.severity === "medium").length,
@@ -1873,6 +1997,28 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       vulnclasses,
       tasks,
     };
+  }
+  if (path === "/exploration/findings/bulk-report-state" && m === "POST") {
+    const ids = Array.isArray(b.ids) ? b.ids : [];
+    const state = typeof b.report_state === "string" ? b.report_state : "";
+    let updated = 0;
+    let missing = 0;
+    const results = ids.map((id) => {
+      const key = String(id);
+      const f = mockFindings.find((item) => item.id === key);
+      if (!f) {
+        missing++;
+        return { id, found: false, changed: false };
+      }
+      const from = f.report_state ?? "none";
+      const changed = from !== state;
+      if (changed) {
+        f.report_state = state as typeof f.report_state;
+        updated++;
+      }
+      return { id, found: true, changed, from };
+    });
+    return { updated, missing, results };
   }
   if (path === "/exploration/findings/asset-tree") {
     const list = mockApplyAssetScope(mockFilterFindings(q), null);
@@ -2081,6 +2227,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     if (!f) return {};
     if (m === "PATCH") {
       if (typeof b.status === "string") f.status = b.status as typeof f.status;
+      if (typeof b.report_state === "string") f.report_state = b.report_state as typeof f.report_state;
       if (typeof b.severity === "string") f.severity = b.severity as typeof f.severity;
       if (typeof b.name === "string") f.name = b.name;
       if (typeof b.vulnclass === "string") f.vulnclass = b.vulnclass;
@@ -2219,13 +2366,43 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/traffic/hosts" && m === "DELETE") return { deleted: (b.hosts as unknown[])?.length ?? 0 };
   if (path === "/traffic/hosts") return { hosts: D.trafficHosts };
   if (path === "/traffic") return D.traffic;
-  if (path === "/traffic/exchange") return D.trafficDetail;
-  if (path === "/settings" && m === "GET") return D.settings;
-  if (path === "/settings" && m === "PUT") return { ...D.settings, ...b };
+  if (path === "/traffic/exchange") return D.trafficStreamDetails[q.get("id") ?? ""] ?? D.trafficDetail;
+  if (path === "/traffic/stream") {
+    const direction = (q.get("direction") ?? "").trim().toLowerCase();
+    if (direction && direction !== "c2s" && direction !== "s2c") throw new Error("invalid stream direction");
+    const items = (D.trafficStreamMessages[q.get("exchange") ?? ""] ?? []).filter(
+      (message) => !direction || message.direction === direction || message.direction === "meta",
+    );
+    const offset = Math.max(0, Number(q.get("offset")) || 0);
+    const requestedLimit = Number(q.get("limit"));
+    const limit = requestedLimit > 0 ? Math.min(200, requestedLimit) : 50;
+    return {
+      items: items.slice(offset, offset + limit),
+      total: items.length,
+      message_total: items.filter((message) => message.direction !== "meta").length,
+    };
+  }
+  if (path === "/settings/dnslog" && m === "GET") return { enabled: false, server: "", domain: "", token_set: false };
+  if (path === "/settings/dnslog" && m === "PUT")
+    return { enabled: b.enabled, server: b.server, domain: b.domain, token_set: Boolean(b.token) };
+  if (path === "/settings/dnslog/test" && m === "POST") return { ok: true };
+  if (path === "/settings/ssrf-verification" && m === "GET") return { url: ssrfVerificationURL };
+  if (path === "/settings/ssrf-verification" && m === "PUT") {
+    ssrfVerificationURL = String(b.url ?? "");
+    return { url: ssrfVerificationURL };
+  }
+  if (path === "/settings" && m === "GET") return mockSettings();
+  if (path === "/settings" && m === "PUT") return mockSettings(b);
   if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
+  if (path === "/settings/global-proxy/test") return { ok: true, latency_ms: 120, ip: "203.0.113.7" };
+  if (seg[0] === "proxy-pool") return mockProxyPool(m, seg, b);
   if (path === "/settings/python/detect") return { python_interpreter: "/usr/bin/python3" };
   if (path === "/chat")
-    return { reply: "(demo) I have injected this suggestion as a high-priority intent; the work agent will execute it as soon as possible.", mode: "hint" };
+    return {
+      reply:
+        "(demo) I have injected this suggestion as a high-priority intent; the work agent will execute it as soon as possible.",
+      mode: "hint",
+    };
   if (path === "/gc") return { removed: 0 };
 
   // ── Tool execution history ──
@@ -2257,11 +2434,29 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   if (path === "/llm" && m === "GET") return D.llmConfig;
   if (path === "/llm" && m === "POST") return { ok: true };
-  if (path === "/llm/test")
-    return { ok: true, latency_ms: 128, model: String(b.model ?? "claude-opus-4-8"), reply: "OK" };
-  if (path === "/llm/profiles" && m === "GET") return { profiles: D.llmProfiles };
-  if (path === "/llm/profiles" && m === "POST") return { id: Number(b.id) || 3 };
-  if (path === "/llm/profiles/active") return { ok: true };
+  if (path === "/llm/profiles" && m === "GET") {
+    const profiles = D.llmProfiles.map((p) => ({
+      ...p,
+      request_timeout_seconds: mockProfileTimeouts.get(Number(p.id)),
+    }));
+    return { profiles };
+  }
+  if (m === "POST" && (path === "/llm/test" || path === "/llm/profiles")) {
+    const testing = path === "/llm/test";
+    const profileId = Number(testing ? b.profile_id : b.id);
+    const seconds = b.request_timeout_seconds ?? mockProfileTimeouts.get(profileId) ?? 0;
+    const request_timeout_seconds = Math.min(86400, Math.max(-1, Math.trunc(Number(seconds))));
+    if (testing) {
+      const stored = D.llmProfiles.find((p) => Number(p.id) === profileId);
+      const model = String(b.model ?? stored?.model ?? "claude-opus-4-8");
+      return { ok: true, latency_ms: 128, model, reply: "OK", request_timeout_seconds };
+    }
+    const id = profileId || Math.max(0, ...mockProfileTimeouts.keys()) + 1;
+    mockProfileTimeouts.set(id, request_timeout_seconds);
+    return { id, request_timeout_seconds, active_profile_reload: "applied" };
+  }
+  if (path === "/llm/profiles/active") return { ok: true, active_profile_reload: "applied" };
+  if (path === "/llm/profiles/reload" && m === "POST") return { active_profile_reload: "applied" };
   if (path === "/llm/pool" && m === "GET") return D.llmPool;
   if (path === "/llm/pool/reset")
     return { ...D.llmPool, chain: D.llmPool.chain.map((c) => ({ ...c, state: "ok", fails: 0, cooldown_secs: 0 })) };
@@ -2394,7 +2589,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/skills" && m === "POST") return { name: String(b.name ?? "new-skill") };
   if (seg[0] === "skills" && seg[2] === "files" && seg.length === 3) return { files: ["SKILL.md"] };
   if (seg[0] === "skills" && seg[2] === "files" && seg.length >= 4)
-    return { content: "# SKILL.md\n\n(demo) This is a sample description file for this skill.", file: seg.slice(3).join("/") };
+    return {
+      content: "# SKILL.md\n\n(demo) This is a sample description file for this skill.",
+      file: seg.slice(3).join("/"),
+    };
 
   // ── visibility ──
   if (seg[0] === "visibility" && m === "GET") return { agents: [] };
@@ -2403,6 +2601,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/intercept/rules" && m === "GET") return { rules: D.interceptRules };
   if (seg[0] === "intercept" && seg[1] === "rules" && seg[3] === "toggle")
     return { ok: true, enabled: b.enabled ?? true };
+  if (path === "/intercept/pending/count" && m === "GET")
+    return { count: mockInterceptHistory.filter((r) => r.status === "pending").length };
   if (path === "/intercept/pending" && m === "GET")
     return { pending: mockInterceptHistory.filter((r) => r.status === "pending") };
   if (seg[0] === "intercept" && seg[1] === "pending" && seg[3] === "decide") {
@@ -2419,6 +2619,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       detail.execution_status = b.decision === "allowed" ? "unknown" : "not_executed";
       detail.output = b.decision === "allowed" ? "Demo mode did not execute the tool." : "";
     }
+    if (b.allow_egress && b.decision === "allowed") {
+      if (row.decision_source === "target" && row.task_id) return { ok: true, egress_granted: ["app.example.com"] };
+      return { ok: true, egress_granted: [] };
+    }
     return { ok: true };
   }
   if (seg[0] === "intercept" && seg[1] === "history" && seg.length === 3) {
@@ -2431,10 +2635,13 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/intercept/history" || (seg[0] === "intercept" && seg[1] === "task")) {
     const status = q.get("status") || "";
     const decisionSource = q.get("decision_source") || "";
-    if (status && !["pending", "allowed", "denied", "timeout"].includes(status)) throw new Error("invalid approval status");
-    if (decisionSource && !["model", "rule", "unknown"].includes(decisionSource)) throw new Error("invalid decision source");
+    if (status && !["pending", "allowed", "denied", "timeout"].includes(status))
+      throw new Error("invalid approval status");
+    if (decisionSource && !["model", "rule", "target", "unknown"].includes(decisionSource))
+      throw new Error("invalid decision source");
     const decidedBy = q.get("decided_by") || "";
-    if (decidedBy && !["human", "rule", "model", "system"].includes(decidedBy)) throw new Error("invalid decided_by");
+    if (decidedBy && !["human", "rule", "model", "system", "turbo"].includes(decidedBy))
+      throw new Error("invalid decided_by");
     const filtered = mockInterceptHistory.filter((row) => {
       const source =
         row.decision_source || (row.rule_id ? "rule" : row.reason?.startsWith("[model]") ? "model" : "unknown");
@@ -2495,4 +2702,183 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   )
     ? []
     : {};
+}
+
+let ssrfVerificationURL = "";
+
+// Proxy pool (#545), in memory. Like the server, it never returns an address.
+type MockPoolEntry = import("@/lib/types").ProxyPoolEntry;
+const mockPool: MockPoolEntry[] = [];
+const mockPoolAddresses = new WeakMap<MockPoolEntry, string>();
+
+// Close to the server's NormalizeProxyAddress: scheme and host in lower case
+// and the default port made explicit, so "http://h" and "http://h:80" are the
+// same address. Known difference, demo only: URL canonicalizes shorthand and
+// integer IPv4 hosts (127.1, 2130706433) that the server keeps as typed.
+// Anything that does not parse is kept as typed.
+function mockNormalizeProxyAddress(raw: string): string {
+  const trimmed = raw.trim();
+  try {
+    const u = new URL(trimmed);
+    const scheme = u.protocol.slice(0, -1).toLowerCase();
+    const defaults: Record<string, string> = { http: "80", https: "443", socks5: "1080" };
+    if (!(scheme in defaults)) return trimmed;
+    const user = u.username ? `${u.username}${u.password ? `:${u.password}` : ""}@` : "";
+    const port = String(Number(u.port || defaults[scheme]));
+    return `${scheme}://${user}${u.hostname.toLowerCase()}:${port}`;
+  } catch {
+    return trimmed;
+  }
+}
+
+// The handshake a reachability check reports, by scheme, as the server does.
+function mockHandshake(address: string): "tcp" | "tls" | "socks5" | "socks5_auth" {
+  if (address.startsWith("http://")) return "tcp";
+  if (address.startsWith("https://")) return "tls";
+  return address.includes("@") ? "socks5_auth" : "socks5";
+}
+// The server's checks on a new or edited entry, with its messages.
+function mockInvalid(reason: string): Error {
+  return new Error(`invalid proxy pool entry: ${reason}`);
+}
+function mockValidAddress(raw: string): string {
+  const trimmed = raw.trim();
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    // The server checks the scheme first: "http:host" is then an opaque URL
+    // (no path allowed), and "host:port" or a bare host has no usable scheme.
+    if (/^(https?|socks5):/i.test(trimmed)) throw mockInvalid("a proxy address has no path, query or fragment");
+    throw mockInvalid("use an http://, https:// or socks5:// address");
+  }
+  let u: URL;
+  try {
+    u = new URL(raw.trim());
+  } catch {
+    throw mockInvalid("the address does not parse as a URL");
+  }
+  if (!["http:", "https:", "socks5:"].includes(u.protocol.toLowerCase())) {
+    throw mockInvalid("use an http://, https:// or socks5:// address");
+  }
+  // Read from the text as typed: URL resolves "/a/.." and drops a bare "?".
+  const typed = raw.trim();
+  const afterScheme = typed.slice(typed.indexOf("//") + 2);
+  const authorityEnd = afterScheme.search(/[/?#\\]/);
+  const rest = authorityEnd < 0 ? "" : afterScheme.slice(authorityEnd);
+  if (rest !== "" && rest !== "/") throw mockInvalid("a proxy address has no path, query or fragment");
+  if (!u.hostname) throw mockInvalid("the address has no host");
+  const authority = authorityEnd < 0 ? afterScheme : afterScheme.slice(0, authorityEnd);
+  if (authority.endsWith(":")) throw mockInvalid("the port is empty");
+  if (u.port === "0") throw mockInvalid("the port must be between 1 and 65535");
+  return mockNormalizeProxyAddress(raw);
+}
+function mockValidLabel(raw: unknown): string {
+  const label = String(raw ?? "").trim();
+  if (!label) throw mockInvalid("a label is required");
+  if ([...label].length > 100) throw mockInvalid("the label exceeds 100 characters");
+  return label;
+}
+function mockCheckDuplicate(address: string, self?: MockPoolEntry) {
+  for (const x of mockPool) {
+    if (x !== self && mockPoolAddresses.get(x) === address) {
+      throw new Error("a proxy pool entry with this address already exists");
+    }
+  }
+}
+let mockPoolNextID = 1;
+let mockGlobalProxySet = false;
+let mockCheckURLSet = false;
+
+// Settings with the pool's view, masked like the server's: a global proxy saved
+// here deactivates the pool, and a masked value sent back keeps the stored one.
+function mockSettings(patch?: Record<string, unknown>): unknown {
+  const masked = (v: unknown) =>
+    String(v ?? "")
+      .trim()
+      .startsWith("__masked__");
+  if (patch && "global_proxy" in patch && !masked(patch.global_proxy)) {
+    mockGlobalProxySet = String(patch.global_proxy ?? "").trim() !== "";
+    for (const x of mockPool) x.active = false;
+  }
+  if (patch && "proxy_check_url" in patch && !masked(patch.proxy_check_url)) {
+    mockCheckURLSet = String(patch.proxy_check_url ?? "").trim() !== "";
+  }
+  const active = mockPool.find((x) => x.active);
+  const { global_proxy: _gp, proxy_check_url: _cu, ...rest } = patch ?? {};
+  return {
+    ...D.settings,
+    ...rest,
+    global_proxy: mockGlobalProxySet || active ? "__masked__" : "",
+    global_proxy_pool_entry: active ? { id: active.id, label: active.label } : null,
+    proxy_check_url: mockCheckURLSet ? "__masked__" : "",
+    proxy_check_url_set: mockCheckURLSet,
+  };
+}
+
+function mockProxyPool(m: string, seg: string[], b: Record<string, unknown>): unknown {
+  const now = new Date().toISOString();
+  if (seg.length === 1 && m === "GET") return structuredClone({ entries: mockPool });
+  if (seg.length === 1 && m === "POST") {
+    const label = mockValidLabel(b.label);
+    const address = mockValidAddress(String(b.address ?? ""));
+    mockCheckDuplicate(address);
+    const e: MockPoolEntry = {
+      id: mockPoolNextID++,
+      label,
+      address: "__masked__",
+      address_set: true,
+      enabled: b.enabled !== false,
+      active: false,
+      egress_ip: null,
+      last_check_at: null,
+      last_check_ok: null,
+      created_at: now,
+      updated_at: now,
+    };
+    mockPoolAddresses.set(e, address);
+    mockPool.push(e);
+    return structuredClone(e);
+  }
+  const e = mockPool.find((x) => x.id === Number(seg[1]));
+  if (!e) throw new Error("proxy pool entry not found");
+  const applied = { saved: true, recorder: "ok", browser_sync: "skipped", agents: "ok" } as const;
+  if (seg.length === 2 && m === "PATCH") {
+    if (b.enabled === false && e.active) throw new Error("the active proxy pool entry cannot be disabled or deleted");
+    const label = typeof b.label === "string" ? mockValidLabel(b.label) : undefined;
+    const typed = typeof b.address === "string" ? b.address.trim() : undefined;
+    // The UI leaves the address out to keep it; a blank one is refused, as on the server.
+    const address = typed === undefined || typed.startsWith("__masked__") ? "" : mockValidAddress(typed);
+    if (address !== "") mockCheckDuplicate(address, e);
+    if (label !== undefined) e.label = label;
+    if (typeof b.enabled === "boolean") e.enabled = b.enabled;
+    const moved = address !== "" && address !== mockPoolAddresses.get(e);
+    if (moved) {
+      mockPoolAddresses.set(e, address);
+      e.egress_ip = null;
+      e.last_check_at = null;
+      e.last_check_ok = null;
+    }
+    e.updated_at = now;
+    return structuredClone(moved && e.active ? { ...e, applied } : e);
+  }
+  if (seg.length === 2 && m === "DELETE") {
+    if (e.active) throw new Error("the active proxy pool entry cannot be disabled or deleted");
+    mockPool.splice(mockPool.indexOf(e), 1);
+    return { deleted: e.id };
+  }
+  if (seg[2] === "activate" && m === "POST") {
+    if (!e.enabled) throw new Error("a disabled proxy pool entry cannot be activated");
+    for (const x of mockPool) x.active = x === e;
+    mockGlobalProxySet = true;
+    return structuredClone({ ...e, applied });
+  }
+  if (seg[2] === "check" && m === "POST") {
+    const egressIP = mockCheckURLSet ? "203.0.113.7" : null;
+    const check: NonNullable<MockPoolEntry["check"]> = egressIP
+      ? { ok: true, mode: "echo", egress_ip: egressIP, latency_ms: 85 }
+      : { ok: true, mode: "reachability", handshake: mockHandshake(mockPoolAddresses.get(e) ?? ""), latency_ms: 85 };
+    e.egress_ip = egressIP;
+    e.last_check_at = now;
+    e.last_check_ok = check.ok;
+    return structuredClone({ ...e, check });
+  }
+  throw new Error("mock: unsupported proxy pool route");
 }

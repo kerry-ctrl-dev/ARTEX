@@ -6,6 +6,7 @@ import { CheckIcon, CopyIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
+import { t } from "@/i18n";
 import { cn, copyText } from "@/lib/utils";
 
 type CopyButtonProps = {
@@ -23,44 +24,42 @@ type CopyButtonProps = {
 // contexts it degrades automatically (see copyText).
 export function CopyButton({
   text,
-  successMessage = "Copied",
-  label = "Copy",
+  successMessage = t("Copied"),
+  label = t("Copy"),
   size = "sm",
   variant = "outline",
   className,
 }: CopyButtonProps) {
-  const [copied, setCopied] = React.useState(false);
+  const [copiedText, setCopiedText] = React.useState<string | null>(null);
+  const attempt = React.useRef(0);
   const timer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   React.useEffect(() => {
     return () => {
+      attempt.current++;
       if (timer.current) clearTimeout(timer.current);
     };
   }, []);
 
   async function handleCopy() {
     if (!text) return;
+    const id = ++attempt.current;
     const ok = await copyText(text);
+    // A slower clipboard write must not replace feedback from a newer click.
+    if (id !== attempt.current) return;
+    if (timer.current) clearTimeout(timer.current);
+    setCopiedText(ok ? text : null);
     if (ok) {
-      setCopied(true);
       toast.success(successMessage);
-      if (timer.current) clearTimeout(timer.current);
-      timer.current = setTimeout(() => setCopied(false), 1500);
+      timer.current = setTimeout(() => setCopiedText(null), 1500);
     } else {
-      toast.error("Copy failed; select the text manually to copy");
+      toast.error(t("Copy failed; select the text manually to copy"));
     }
   }
 
   return (
-    <Button
-      type="button"
-      size={size}
-      variant={variant}
-      className={cn(className)}
-      disabled={!text}
-      onClick={handleCopy}
-    >
-      {copied ? <CheckIcon /> : <CopyIcon />}
+    <Button type="button" size={size} variant={variant} className={cn(className)} disabled={!text} onClick={handleCopy}>
+      {copiedText !== null && copiedText === text ? <CheckIcon /> : <CopyIcon />}
       {label}
     </Button>
   );

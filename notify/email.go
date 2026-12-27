@@ -2,13 +2,16 @@ package notify
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"mime"
 	"net"
+	"net/mail"
 	"net/smtp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -57,6 +60,12 @@ func (emailChannel) Validate(cfg map[string]any) error {
 	if len(cfgStrings(cfg, "to")) == 0 {
 		return errors.New("at least one recipient address is required")
 	}
+	if slices.ContainsFunc(cfgStrings(cfg, "to"), hasLineBreak) {
+		return errors.New("recipient address must not contain line breaks")
+	}
+	if _, err := senderAddress(cfgString(cfg, "from")); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -72,6 +81,10 @@ func (c emailChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 	password := cfgString(cfg, "password")
 	implicitTLS := cfgBool(cfg, "tls")
 
+	sender, err := senderAddress(from)
+	if err != nil {
+		return 0, Permanent(err)
+	}
 	msg, err := buildEmailMessage(from, to, m)
 	if err != nil {
 		return 0, Permanent(err)
@@ -94,8 +107,8 @@ func (c emailChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 		}
 	}
 	if username != "" {
-		if err := client.Auth(smtp.PlainAuth("", username, password, host)); err != nil {
-			// smtp.PlainAuth refuses to send credentials over an unencrypted
+		if err := client.Auth(emailAuth(client, username, password, host)); err != nil {
+			// Both mechanisms refuse to send credentials over an unencrypted
 			// connection (unless the target is localhost). That is **correct**
 			// security behavior and must not be bypassed, but the reason needs to
 			// be spelled out — otherwise the user just sees "unencrypted
@@ -106,8 +119,9 @@ func (c emailChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 			return 0, Permanent(fmt.Errorf("SMTP authentication failed: %w", err))
 		}
 	}
-	if err := client.Mail(from); err != nil {
-		return 0, smtpStageError(fmt.Sprintf("sender %s rejected", from), err)
+	// The envelope sender is the bare address; the display name stays in the header.
+	if err := client.Mail(sender.Address); err != nil {
+		return 0, smtpStageError(fmt.Sprintf("sender %s rejected", sender.Address), err)
 	}
 	for _, rcpt := range to {
 		if err := client.Rcpt(rcpt); err != nil {
@@ -132,6 +146,46 @@ func (c emailChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 	return len(m.Items), nil
 }
 
+// emailAuth picks the mechanism for a username and password: PLAIN, or LOGIN
+// when that is the only one of the two the server offers, as on Microsoft 365.
+func emailAuth(client *smtp.Client, username, password, host string) smtp.Auth {
+	_, offered := client.Extension("AUTH")
+	mechanisms := strings.Fields(strings.ToUpper(offered))
+	if slices.Contains(mechanisms, "LOGIN") && !slices.Contains(mechanisms, "PLAIN") {
+		return &loginAuth{plain: smtp.PlainAuth("", username, password, host), answers: []string{username, password}}
+	}
+	return smtp.PlainAuth("", username, password, host)
+}
+
+// loginAuth implements the LOGIN mechanism, which net/smtp does not provide. The
+// server prompts for the username, then for the password; the prompt text is not
+// standardized, so only the order counts.
+type loginAuth struct {
+	// plain supplies the checks made before credentials are sent: an encrypted
+	// connection (or localhost) and the expected host name.
+	plain   smtp.Auth
+	answers []string
+}
+
+func (a *loginAuth) Start(server *smtp.ServerInfo) (string, []byte, error) {
+	if _, _, err := a.plain.Start(server); err != nil {
+		return "", nil, err
+	}
+	return "LOGIN", nil, nil
+}
+
+func (a *loginAuth) Next(_ []byte, more bool) ([]byte, error) {
+	if !more {
+		return nil, nil
+	}
+	if len(a.answers) == 0 {
+		return nil, errors.New("unexpected server challenge")
+	}
+	answer := a.answers[0]
+	a.answers = a.answers[1:]
+	return []byte(answer), nil
+}
+
 // emailDial establishes the SMTP connection.
 //
 // implicitTLS=true uses the port-465 style "TLS on connect"; false uses 25/587
@@ -151,7 +205,7 @@ func (c emailChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 // can also be used to probe ports. The dial phase is the final enforcement
 // point and also covers DNS rebinding.
 func emailDial(ctx context.Context, addr, host string, implicitTLS bool) (*smtp.Client, error) {
-	d := &net.Dialer{Timeout: emailDialTimeout, Control: blockInternalDial}
+	d := deliveryDialer(addr, emailDialTimeout)
 	var conn net.Conn
 	var err error
 	if implicitTLS {
@@ -217,9 +271,20 @@ func smtpReplyCode(text string) int {
 // over-long lines; second, base64 never produces a line starting with ".",
 // avoiding SMTP dot-stuffing entirely.
 func buildEmailMessage(from string, to []string, m Message) (string, error) {
+	// From and To go into header lines: a CR or LF would start a new header.
+	if hasLineBreak(from) {
+		return "", errors.New("sender address must not contain line breaks")
+	}
+	if slices.ContainsFunc(to, hasLineBreak) {
+		return "", errors.New("recipient address must not contain line breaks")
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "From: %s\r\n", from)
 	fmt.Fprintf(&b, "To: %s\r\n", strings.Join(to, ", "))
+	// RFC 5322 requires Date and recommends Message-ID. Not every submission
+	// server adds them, and spam filters penalize mail without them.
+	fmt.Fprintf(&b, "Date: %s\r\n", time.Now().Format(time.RFC1123Z))
+	fmt.Fprintf(&b, "Message-ID: <%s@%s>\r\n", rand.Text(), messageIDDomain(from))
 	// A non-ASCII subject must be RFC 2047 encoded, otherwise clients display it
 	// as mojibake.
 	fmt.Fprintf(&b, "Subject: %s\r\n", mime.QEncoding.Encode("utf-8", htmlTitle(m)))
@@ -236,4 +301,36 @@ func buildEmailMessage(from string, to []string, m Message) (string, error) {
 	}
 	b.WriteString(encoded + "\r\n")
 	return b.String(), nil
+}
+
+// senderAddress parses the configured sender with net/mail, so a display name and
+// comments are accepted and the bare address is what gets used. A line break is
+// refused before parsing: the value lands in header lines.
+func senderAddress(from string) (*mail.Address, error) {
+	if hasLineBreak(from) {
+		return nil, errors.New("sender address must not contain line breaks")
+	}
+	addr, err := mail.ParseAddress(from)
+	if err != nil {
+		return nil, fmt.Errorf("invalid sender address: %w", err)
+	}
+	return addr, nil
+}
+
+// hasLineBreak reports whether s contains CR or LF.
+func hasLineBreak(s string) bool {
+	return strings.ContainsAny(s, "\r\n")
+}
+
+// messageIDDomain is the right-hand side of a Message-ID: the domain of the parsed
+// sender address, or "localhost" when there is none (or the sender does not parse).
+func messageIDDomain(from string) string {
+	addr, err := senderAddress(from)
+	if err != nil {
+		return "localhost"
+	}
+	if i := strings.LastIndex(addr.Address, "@"); i >= 0 && i+1 < len(addr.Address) {
+		return addr.Address[i+1:]
+	}
+	return "localhost"
 }

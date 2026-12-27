@@ -1,5 +1,7 @@
 "use client";
 
+import { type ComponentProps, useState } from "react";
+
 import { CheckIcon } from "lucide-react";
 
 import { Input } from "@/components/ui/input";
@@ -7,6 +9,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { t } from "@/i18n";
 import type { NotificationFilter } from "@/lib/types";
 
 // asText / inputType are value helpers local to this file (tightly coupled to control rendering); they do not belong in channel-fields.
@@ -26,6 +29,28 @@ function inputType(kind: FieldKind): "text" | "password" | "number" {
   if (kind === "password") return "password";
   if (kind === "number") return "number";
   return "text";
+}
+
+type ChannelSelectProps = Pick<ComponentProps<typeof Select>, "children" | "disabled" | "value" | "onValueChange"> & {
+  id: string;
+  label: string;
+};
+
+// A label forwards a click without a pointerdown. After a mouse selection Radix
+// only focuses the trigger on that click, so open the list explicitly as well.
+export function ChannelSelect({ id, label, children, ...props }: ChannelSelectProps) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Label htmlFor={id}>{label}</Label>
+      <Select {...props} open={open} onOpenChange={setOpen}>
+        <SelectTrigger id={id} onClick={() => setOpen(true)}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>{children}</SelectContent>
+      </Select>
+    </>
+  );
 }
 
 // ConfigField renders the control matching a field definition.
@@ -64,19 +89,13 @@ export function ConfigField({
   if (def.kind === "select") {
     return (
       <div className="grid gap-2">
-        <Label>{def.label}</Label>
-        <Select value={raw || def.options?.[0]?.value} onValueChange={onChange}>
-          <SelectTrigger>
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {(def.options ?? []).map((o) => (
-              <SelectItem key={o.value} value={o.value}>
-                {o.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <ChannelSelect id={id} label={def.label} value={raw || def.options?.[0]?.value} onValueChange={onChange}>
+          {(def.options ?? []).map((o) => (
+            <SelectItem key={o.value} value={o.value}>
+              {o.label}
+            </SelectItem>
+          ))}
+        </ChannelSelect>
       </div>
     );
   }
@@ -120,7 +139,9 @@ export function ConfigField({
   const hint = masked ? (
     <p className="text-muted-foreground flex items-center gap-1 text-xs">
       <CheckIcon className="size-3" />
-      Saved{maskedTail ? ` (tail ${maskedTail})` : ""} · enter a new value to overwrite, clear to remove it
+      {maskedTail
+        ? t("Saved (tail {tail}) · enter a new value to overwrite, clear to remove it", { tail: maskedTail })
+        : t("Saved · enter a new value to overwrite, clear to remove it")}
     </p>
   ) : (
     def.help && <p className="text-muted-foreground text-xs">{def.help}</p>
@@ -141,13 +162,15 @@ export function FilterSummary({ filter }: { filter: NotificationFilter }) {
   if (filter.min_severity) {
     parts.push(SEVERITY_OPTIONS.find((o) => o.value === filter.min_severity)?.label ?? filter.min_severity);
   }
-  if (filter.vulnclass_include?.length) parts.push(`${filter.vulnclass_include.length} type keywords`);
-  if (filter.vulnclass_exclude?.length) parts.push(`excludes ${filter.vulnclass_exclude.length} keywords`);
-  if (filter.task_ids?.length) parts.push(`${filter.task_ids.length} tasks`);
-  if (filter.asset_ids?.length) parts.push(`${filter.asset_ids.length} assets`);
-  if (filter.on_status_change) parts.push("includes status changes");
+  if (filter.vulnclass_include?.length)
+    parts.push(t("{count} type keywords", { count: filter.vulnclass_include.length }));
+  if (filter.vulnclass_exclude?.length)
+    parts.push(t("excludes {count} keywords", { count: filter.vulnclass_exclude.length }));
+  if (filter.task_ids?.length) parts.push(t("{count} tasks", { count: filter.task_ids.length }));
+  if (filter.asset_ids?.length) parts.push(t("{count} assets", { count: filter.asset_ids.length }));
+  if (filter.on_status_change) parts.push(t("includes status changes"));
   if (parts.length === 0) {
-    return <p className="text-muted-foreground text-sm">All vulnerabilities</p>;
+    return <p className="text-muted-foreground text-sm">{t("All vulnerabilities")}</p>;
   }
   return <p className="text-muted-foreground text-sm">{parts.join(" · ")}</p>;
 }

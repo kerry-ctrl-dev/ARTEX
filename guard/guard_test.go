@@ -2,6 +2,7 @@ package guard
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -41,6 +42,34 @@ func TestPreToolUsePassthrough(t *testing.T) {
 	}
 }
 
+// A deny must not leave a prior allow row in the audit ring.
+func TestPreToolUseAuditIsFinalDecision(t *testing.T) {
+	ic := intercept.New(nil)
+	ic.SetRulesForTest([]db.InterceptRule{{
+		ID: 1, Name: "deny nmap", Enabled: true, Priority: 10,
+		MatchTarget: "tool_input", MatchType: "string", Action: "deny",
+		Pattern: "nmap", Message: "no nmap",
+	}})
+	g := NewWithInterceptor(ic)
+	input, _ := json.Marshal(map[string]string{"command": "nmap -sV x"})
+	block, _, _ := g.Hooks().PreToolUse(context.Background(), "Bash", input)
+	if !block {
+		t.Fatal("expected block")
+	}
+	audit := g.Audit()
+	if len(audit) != 1 || audit[0].Action != "block" || audit[0].Tool != "Bash" {
+		t.Fatalf("audit=%+v, want a single block", audit)
+	}
+	if audit[0].Command != "nmap -sV x" {
+		t.Fatalf("block command=%q, want the denied command", audit[0].Command)
+	}
+	for _, e := range audit {
+		if e.Action == "allow" {
+			t.Fatalf("blocked call still has an allow row: %+v", audit)
+		}
+	}
+}
+
 // The target-only guard (planner, main agent) runs the built-in deny rules and
 // the target gate: no user intercept rule, no fallback judge, no audit-ring entry
 // for a call that passes (in production the built-in rules come from the store,
@@ -62,15 +91,12 @@ func TestTargetOnlyGuardSkipsRules(t *testing.T) {
 	}
 
 	// Control: on the same store-less interceptor the full guard does reach the
-	// rule store, which is what makes the absence of a panic below meaningful.
-	func() {
-		defer func() {
-			if recover() == nil {
-				t.Fatal("control: the full guard was expected to read the rule store")
-			}
-		}()
-		NewWithInterceptor(intercept.New(nil)).Hooks().PreToolUse(context.Background(), calls[0].tool, []byte(calls[0].input))
-	}()
+	// rule store and panics, which hook.Registry.PreToolUse recovers fail-closed
+	// into a hook-failure block; that is what makes the unblocked passes below
+	// meaningful.
+	if block, msg, _ := NewWithInterceptor(intercept.New(nil)).Hooks().PreToolUse(context.Background(), calls[0].tool, []byte(calls[0].input)); !block || msg != "a PreToolUse hook failed; the call was blocked" {
+		t.Fatalf("control: the full guard was expected to fail reading the rule store, got block=%v msg=%q", block, msg)
+	}
 
 	g := NewTargetOnly(intercept.New(nil))
 	scopes := map[string]context.Context{
@@ -151,6 +177,56 @@ func TestTargetOnlyGuardAppliesBuiltinDenyRules(t *testing.T) {
 	}
 }
 
+// The seeded recursive-force-delete rule holds for every shell spelling of the
+// command: Bash removes quotes, backslashes and line continuations and decodes
+// $'...' before it runs rm, so the hook decides on the same words. Both the
+// worker guard and the target-only guard read the rules from the database.
+func TestBuiltinRecursiveDeleteRuleDecodesShellWords(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	d, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	const ruleMsg = "Recursive force delete is forbidden"
+	denied := []string{
+		`rm -rf ./x`,
+		`r\m -rf ./x`,
+		`r''m -rf ./x`,
+		`"r"m -rf ./x`,
+		`/bin/r\m -rf ./x`,
+		`$'r\x6d' -rf ./x`,
+		`rm -r''f ./x`,
+		`rm $'-rf' ./x`,
+		`rm -r$'f' ./x`,
+		`rm -R -$'f' ./x`,
+		`command r\m --recursive ./x`,
+		"r\\\nm -rf ./x",
+		"rm -r \\\n -f ./x",
+		"cd ./w\nr\\m -rf ./x",
+		"true\nrm -rf ./x",
+	}
+	for name, g := range map[string]*Guard{
+		"worker guard":      NewWithInterceptor(intercept.New(d)),
+		"target-only guard": NewTargetOnly(intercept.New(d)),
+	} {
+		for _, cmd := range denied {
+			input, _ := json.Marshal(map[string]string{"command": cmd})
+			if block, msg := pre(g, context.Background(), "Bash", string(input)); !block || !strings.Contains(msg, ruleMsg) {
+				t.Errorf("%s: %q block=%v msg=%q, want the recursive-force-delete rule", name, cmd, block, msg)
+			}
+		}
+		input, _ := json.Marshal(map[string]string{"command": "rm -r ./x"})
+		if block, msg := pre(g, context.Background(), "Bash", string(input)); block {
+			t.Errorf("%s: rm -r without force was blocked: %s", name, msg)
+		}
+	}
+}
+
 // A deny rule with an oversized message reaches the model capped, with the
 // platform framing and the guidance intact.
 func TestDenyRuleReasonIsCapped(t *testing.T) {
@@ -189,7 +265,7 @@ func TestTargetBlockReasonIsCapped(t *testing.T) {
 	}
 	if !utf8.ValidString(msg) ||
 		!strings.HasPrefix(msg, "[ARTEX platform control, not target defense] TARGET_DENIED: target app.example.com:443: ") ||
-		!strings.HasSuffix(msg, strings.Repeat("é", maxBlockReasonRunes)+" …(truncated). "+targetGuidance[intercept.TargetDenied]) {
+		!strings.HasSuffix(msg, strings.Repeat("é", maxBlockReasonRunes)+" …(truncated). "+targetGuidance[intercept.TargetDenied]+deniedTargetSuggestion) {
 		t.Errorf("capped message lost its target or guidance: %q...%q", msg[:120], msg[len(msg)-120:])
 	}
 }
@@ -207,7 +283,7 @@ func TestShortBlockReasonUnchanged(t *testing.T) {
 	}
 	res := intercept.TargetResult{Code: intercept.TargetDenied, Host: "app.example.com", Port: 443, Reason: "the request was denied"}
 	if got, want := TargetBlockMessage(res),
-		"[ARTEX platform control, not target defense] TARGET_DENIED: target app.example.com:443: the request was denied. "+targetGuidance[intercept.TargetDenied]; got != want {
+		"[ARTEX platform control, not target defense] TARGET_DENIED: target app.example.com:443: the request was denied. "+targetGuidance[intercept.TargetDenied]+deniedTargetSuggestion; got != want {
 		t.Errorf("TargetBlockMessage = %q, want %q", got, want)
 	}
 }
@@ -254,4 +330,226 @@ func TestPlatformBlocksSummarizesBlocks(t *testing.T) {
 	}
 }
 
+// A rule store that cannot be read blocks the call end to end, in the full guard
+// (workers, chat) and in the target-only guard (planner, main agent), instead of
+// letting it run unchecked. The handle is closed before its first query, so no
+// server is contacted.
+func TestUnreadableRuleStoreBlocksCalls(t *testing.T) {
+	closed := func() *intercept.Interceptor {
+		sqlDB, err := sql.Open("pgx", "postgres://u:p@127.0.0.1:1/unreachable")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sqlDB.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return intercept.New(&db.DB{DB: sqlDB})
+	}
+	for name, g := range map[string]*Guard{
+		"full guard":        NewWithInterceptor(closed()),
+		"target-only guard": NewTargetOnly(closed()),
+	} {
+		for _, call := range []struct{ tool, input string }{
+			{"Bash", `{"command":"ls -la"}`},
+			{"Monitor", `{"command":"tail -f /dev/null"}`},
+			{"create_mcp", `{"name":"x","command":"sh"}`},
+		} {
+			block, msg := pre(g, context.Background(), call.tool, call.input)
+			if !block || !strings.HasPrefix(msg, "[ARTEX platform control, not target defense]") ||
+				!strings.Contains(msg, "intercept rules could not be loaded") {
+				t.Errorf("%s: %s block=%v msg=%q, want a block that names the unreadable rule store", name, call.tool, block, msg)
+			}
+		}
+	}
+	// The blocked call is recorded as a block, never as an allow.
+	g := NewWithInterceptor(closed())
+	pre(g, context.Background(), "Bash", `{"command":"ls -la"}`)
+	if a := g.Audit(); len(a) != 1 || a[0].Action != "block" {
+		t.Errorf("audit = %+v, want one block entry", a)
+	}
+}
+
+// The built-in finding-status approval is outside the configurable tool list,
+// remains active in a target-only guard, and is marked human-only even when the
+// task scope has Turbo enabled.
+func TestFindingStatusApprovalSurvivesSavedToolsAndTargetOnly(t *testing.T) {
+	ic := intercept.New(nil)
+	ic.SetRulesForTest([]db.InterceptRule{{
+		ID: 1, Name: "[built-in] Finding triage status change", Enabled: true, Priority: 95,
+		MatchTarget: "tool_name", MatchType: "regex", Pattern: `^set_finding_status$`,
+		Action: "ask", Message: "approve finding status",
+	}}, "Bash")
+	if ic.IsToolEnabled(intercept.FindingStatusTool) {
+		t.Fatal("set_finding_status unexpectedly remained in the saved enabled-tools list")
+	}
+	dec, ok := ic.MatchFindingStatusApproval(intercept.FindingStatusTool, []byte(`{"finding_ids":[7],"status":"confirmed"}`))
+	if !ok || dec.Action != "ask" || !dec.HumanOnly {
+		t.Fatalf("decision = %+v, ok=%v; want human-only ask", dec, ok)
+	}
+	base, cancel := context.WithCancel(context.Background())
+	cancel()
+	ctx := intercept.WithTargetScope(intercept.WithTaskContext(base, "7", "worker", nil), intercept.TargetScope{
+		TaskID: "7", Turbo: func() bool { return true },
+	})
+	for name, g := range map[string]*Guard{
+		"full guard":        NewWithInterceptor(ic),
+		"target-only guard": NewTargetOnly(ic),
+	} {
+		block, msg := pre(g, ctx, intercept.FindingStatusTool, `{"finding_ids":[7],"status":"confirmed"}`)
+		if !block || !strings.Contains(msg, "work cancelled") {
+			t.Errorf("%s: block=%v msg=%q; want operator-approval block", name, block, msg)
+		}
+	}
+}
+
+// A deferred custom tool and every MCP tool run through ExecuteExtraTool: the
+// hook sees the wrapper, never the inner name. A deny rule keyed on the real
+// tool used to never apply (GHSA-f7fv).
+func TestExecuteExtraToolDenyAppliesToInnerTool(t *testing.T) {
+	gdb := newGateDB(t) // a real interceptor, so a call no rule covers reaches the judge without panicking
+	gdb.ic.SetRulesForTest([]db.InterceptRule{{
+		ID: 1, Name: "deny the inner tool", Enabled: true, Priority: 50,
+		MatchTarget: "tool_name", MatchType: "regex", Action: "deny",
+		Pattern: `^(?:probe_deferred|mcp__scan__run)$`, Message: "the inner tool is forbidden",
+	}})
+	g := NewWithInterceptor(gdb.ic)
+	for _, name := range []string{"probe_deferred", "mcp__scan__run"} {
+		input := `{"tool_name":"` + name + `","params":{"target":"203.0.113.7"}}`
+		block, msg := pre(g, context.Background(), "ExecuteExtraTool", input)
+		if !block || !strings.Contains(msg, "the inner tool is forbidden") {
+			t.Errorf("%s: block=%v msg=%q, want the inner deny", name, block, msg)
+		}
+	}
+}
+
+// The stricter of the wrapper and inner decisions wins: a wrapper rule can
+// neither skip an inner deny nor relax it.
+func TestExecuteExtraToolStricterDecisionWins(t *testing.T) {
+	wrapperAllow := db.InterceptRule{ID: 1, Name: "allow the wrapper", Enabled: true, Priority: 500,
+		MatchTarget: "tool_name", MatchType: "regex", Action: "allow", Pattern: `^ExecuteExtraTool$`}
+	wrapperDeny := db.InterceptRule{ID: 2, Name: "deny the wrapper", Enabled: true, Priority: 500,
+		MatchTarget: "tool_name", MatchType: "regex", Action: "deny", Pattern: `^ExecuteExtraTool$`, Message: "the wrapper is forbidden"}
+	inner := func(id int64, action, message string) db.InterceptRule {
+		return db.InterceptRule{ID: id, Name: action + " the inner tool", Enabled: true, Priority: 10,
+			MatchTarget: "tool_name", MatchType: "regex", Action: action, Pattern: `^probe_deferred$`, Message: message}
+	}
+	const call = `{"tool_name":"probe_deferred","params":{}}`
+	tests := []struct {
+		name      string
+		rules     []db.InterceptRule
+		wantBlock bool
+		wantMsg   string
+	}{
+		{"inner deny beats wrapper allow", []db.InterceptRule{wrapperAllow, inner(3, "deny", "the inner tool is forbidden")}, true, "the inner tool is forbidden"},
+		{"inner allow cannot relax a wrapper deny", []db.InterceptRule{wrapperDeny, inner(4, "allow", "")}, true, "the wrapper is forbidden"},
+		{"wrapper deny outranks an inner ask", []db.InterceptRule{wrapperDeny, inner(5, "ask", "approve the inner tool")}, true, "the wrapper is forbidden"},
+		{"inner allow alone passes", []db.InterceptRule{inner(6, "allow", "")}, false, ""},
+	}
+	for _, tt := range tests {
+		ic := intercept.New(nil)
+		ic.SetRulesForTest(tt.rules)
+		block, msg := pre(NewWithInterceptor(ic), context.Background(), "ExecuteExtraTool", call)
+		if block != tt.wantBlock || (tt.wantMsg != "" && !strings.Contains(msg, tt.wantMsg)) {
+			t.Errorf("%s: block=%v msg=%q, want block=%v msg containing %q", tt.name, block, msg, tt.wantBlock, tt.wantMsg)
+		}
+	}
+}
+
+// actionRank is the strictness order the wrapper merge relies on.
+func TestActionRankOrdersDenyAskAllow(t *testing.T) {
+	if !(actionRank("deny") > actionRank("ask") && actionRank("ask") > actionRank("allow") && actionRank("allow") > actionRank("")) {
+		t.Fatalf("actionRank does not order deny > ask > allow > none: %d %d %d %d",
+			actionRank("deny"), actionRank("ask"), actionRank("allow"), actionRank(""))
+	}
+}
+
 var _ = hook.PreToolUse
+
+// The audit command of a call is what it types or runs: every input field of
+// shell_send that reaches the session, and the command of Monitor.
+func TestPreToolUseAuditCommandCoversTypedInput(t *testing.T) {
+	for _, c := range []struct {
+		name, tool, input, want string
+	}{
+		{"bash", "Bash", `{"command":"id"}`, "id"},
+		{"shell_open", "shell_open", `{"command":"bash"}`, "bash"},
+		{"py_exec", "py_exec", `{"code":"print(1)","session":"a"}`, "print(1)"},
+		{"monitor", "Monitor", `{"command":"tail -f /var/log/app.log","description":"app log"}`, "tail -f /var/log/app.log"},
+		{"text", "shell_send", `{"session_id":"s","text":"whoami","submit":true}`, "whoami"},
+		{"paste only", "shell_send", `{"session_id":"s","paste":"rm -rf /srv/app"}`, "rm -rf /srv/app"},
+		{"text and paste", "shell_send", `{"session_id":"s","text":"y","paste":"rm -rf /srv/app"}`, "y\nrm -rf /srv/app"},
+		{"hex only", "shell_send", `{"session_id":"s","hex":["0x69","0x64","0x0a"]}`, "id\n"},
+		{"text, hex and paste", "shell_send", `{"session_id":"s","text":"a","hex":["0x62"],"paste":"c"}`, "a\nb\nc"},
+		{"keys only", "shell_send", `{"session_id":"s","keys":["ctrl+c"]}`, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g := New()
+			if block, _, _ := g.Hooks().PreToolUse(context.Background(), c.tool, []byte(c.input)); block {
+				t.Fatal("unexpected block")
+			}
+			audit := g.Audit()
+			if len(audit) != 1 || audit[0].Command != c.want {
+				t.Fatalf("audit=%+v, want one row with command %q", audit, c.want)
+			}
+		})
+	}
+}
+
+// Bash and py_exec run the requests, so both count in the failure attribution.
+func TestPostToolUseAttributesBashAndPyExec(t *testing.T) {
+	g := New()
+	for _, tool := range []string{"Bash", "py_exec", "Read"} {
+		g.Hooks().PostToolUse(context.Background(), tool, []byte(`{}`), []byte(`"403 Forbidden"`), false)
+	}
+	if got := g.Attributions(); got["blocked"] != 2 || len(got) != 1 {
+		t.Fatalf("attributions = %v, want blocked twice", got)
+	}
+}
+
+// A direct call of a specialised built-in tool reaches the fallback judge only
+// if the operator put that tool under the rules. A deferred call of it meets the
+// same check, whether the wrapper is under the rules or not. MCP and custom
+// tools keep the check on the wrapper.
+func TestJudgeOfDeferredBuiltinTool(t *testing.T) {
+	g := newGateDB(t)
+	g.judge("deny")
+	ctx := g.ctx(false, 0)
+	wrap := func(tool string) string { return `{"tool_name":"` + tool + `","params":{"path":"scan.xml"}}` }
+	for _, tc := range []struct {
+		tool    string
+		enabled []string
+		judged  bool
+	}{
+		{"ingest_scan_output", []string{"ExecuteExtraTool"}, false},
+		{"ghidra_job", []string{"ExecuteExtraTool"}, false},
+		{"ingest_scan_output", []string{"ExecuteExtraTool", "ingest_scan_output"}, true},
+		{"ingest_scan_output", []string{"ingest_scan_output"}, true},
+		{"ingest_scan_output", []string{"Bash"}, false},
+	} {
+		g.ic.SetRulesForTest(nil, tc.enabled...)
+		guard := NewWithInterceptor(g.ic)
+		direct, _ := pre(guard, ctx, tc.tool, `{"path":"scan.xml"}`)
+		wrapped, msg := pre(guard, ctx, "ExecuteExtraTool", wrap(tc.tool))
+		if direct != tc.judged || wrapped != tc.judged || wrapped && !strings.Contains(msg, "judge says deny") {
+			t.Errorf("%s with %v under the rules: direct judged=%v, wrapped judged=%v (%q), want %v", tc.tool, tc.enabled, direct, wrapped, msg, tc.judged)
+		}
+		// The planner and the main agent have no judge, also when their target gate is on.
+		if block, msg := pre(NewTargetOnly(g.ic), g.ctx(true, 0), "ExecuteExtraTool", wrap(tc.tool)); block {
+			t.Errorf("%s with %v under the rules: the target-only guard blocks: %q", tc.tool, tc.enabled, msg)
+		}
+	}
+	g.ic.SetRulesForTest(nil, "ExecuteExtraTool")
+	for _, tool := range []string{"mcp__scan__run", "acme_scan", "ghidra_acme"} {
+		if block, msg := pre(NewWithInterceptor(g.ic), ctx, "ExecuteExtraTool", wrap(tool)); !block || !strings.Contains(msg, "judge says deny") {
+			t.Errorf("%s: block=%v msg=%q, want the verdict of the judge", tool, block, msg)
+		}
+	}
+	// The rules of the operator decide on the wrapper and on the tool it runs.
+	for _, pattern := range []string{`^ExecuteExtraTool$`, `^ingest_scan_output$`} {
+		g.ic.SetRulesForTest([]db.InterceptRule{{ID: 1, Name: "deny", Enabled: true, Priority: 50,
+			MatchTarget: "tool_name", MatchType: "regex", Action: "deny", Pattern: pattern, Message: "denied by a rule"}})
+		if block, msg := pre(NewWithInterceptor(g.ic), ctx, "ExecuteExtraTool", wrap("ingest_scan_output")); !block || !strings.Contains(msg, "denied by a rule") {
+			t.Errorf("rule %s: block=%v msg=%q, want the deny", pattern, block, msg)
+		}
+	}
+}

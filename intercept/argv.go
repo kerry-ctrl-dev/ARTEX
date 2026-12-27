@@ -25,9 +25,17 @@ var argvArity = map[string]int{
 }
 
 // argvPrefixLen returns the number of leading tokens that form the prefix.
+// The arity table is keyed by program name, so a path-qualified binary
+// (/usr/bin/git) uses the same arity as the bare name.
 func argvPrefixLen(tokens []string) int {
+	if len(tokens) == 0 {
+		return 0
+	}
+	key := make([]string, len(tokens))
+	copy(key, tokens)
+	key[0] = argvProgramName(tokens[0])
 	for n := len(tokens); n > 0; n-- {
-		if a, ok := argvArity[strings.Join(tokens[:n], " ")]; ok {
+		if a, ok := argvArity[strings.Join(key[:n], " ")]; ok {
 			return min(a, len(tokens))
 		}
 	}
@@ -43,6 +51,8 @@ func ArgvPrefixOf(tokens []string) []string { return tokens[:argvPrefixLen(token
 type argvWord struct {
 	Value   string
 	Literal bool
+	Start   int // byte offset in the command line
+	End     int // byte offset just past the word
 }
 
 var (
@@ -107,6 +117,8 @@ func ParseSimpleCommand(command string) ([]argvWord, error) {
 		if !ok {
 			return nil, errors.New("the command contains an expansion or a substitution")
 		}
+		word.Start = int(w.Pos().Offset())
+		word.End = int(w.End().Offset())
 		words = append(words, word)
 	}
 	if argvWrappers[path.Base(words[0].Value)] {

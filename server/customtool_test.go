@@ -6,10 +6,16 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 func TestRenderTemplateCommand(t *testing.T) {
@@ -31,9 +37,23 @@ func TestRenderTemplateCommand(t *testing.T) {
 
 func TestRenderTemplateHTTP(t *testing.T) {
 	// http: identity (no shell quoting) — raw substitution into url/body.
-	got := renderTemplate("https://x/submit?flag={flag}", map[string]any{"flag": "CTF{abc}"}, identity)
+	// abc is a real param; braces inside the flag value must stay literal.
+	got := renderTemplate("https://x/submit?flag={flag}", map[string]any{
+		"flag": "CTF{abc}",
+		"abc":  "nope",
+	}, identity)
 	if got != "https://x/submit?flag=CTF{abc}" {
 		t.Fatalf("http render: %q", got)
+	}
+}
+
+func TestRenderTemplateDoesNotRescanValues(t *testing.T) {
+	got := renderTemplate("cmd {a} {missing}", map[string]any{
+		"a": "{b}",
+		"b": "; id",
+	}, shellQuote)
+	if got != "cmd '{b}' {missing}" {
+		t.Fatalf("render = %q", got)
 	}
 }
 
@@ -47,7 +67,11 @@ func TestScalarStr(t *testing.T) {
 		{true, "true", true},
 		{float64(80), "80", true},   // integer-valued float → no decimal
 		{float64(1.5), "1.5", true}, // real float
-		{[]any{1, 2}, "", false},    // array → not scalar
+		{json.Number("9007199254740993"), "9007199254740993", true},
+		{json.Number("80.0"), "80", true},
+		{json.Number("1e3"), "1000", true},
+		{json.Number("1.50"), "1.5", true},
+		{[]any{1, 2}, "", false}, // array → not scalar
 		{map[string]any{}, "", false},
 	}
 	for _, c := range cases {
@@ -96,7 +120,7 @@ print("port=" + str(a["port"]))
 `
 	out, err := execPython(context.Background(), interp, "test", code,
 		map[string]any{"target": "example.com", "port": float64(8080)},
-		t.TempDir(), nil, 10*time.Second)
+		t.TempDir(), nil, 10*time.Second, ExecPrivilege{})
 	if err != nil {
 		t.Fatalf("execPython error: %v", err)
 	}
@@ -104,6 +128,65 @@ print("port=" + str(a["port"]))
 		if !strings.Contains(out, want) {
 			t.Fatalf("output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+// findWorkingPython returns a runnable Python 3 interpreter (skipping stubs
+// such as the Windows Store python3 alias that exit 9009).
+func findWorkingPython() string {
+	for _, name := range []string{"python3", "python"} {
+		if p, err := exec.LookPath(name); err == nil {
+			if exec.Command(p, "-P", "-c", "import sys; assert sys.version_info >= (3, 11)").Run() == nil {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+// TestExecPythonIgnoresPlantedWorkspaceModule verifies that execPython passes -P
+// so a planted json.py in the workspace or .tools directory cannot shadow stdlib
+// imports when running a custom script tool.
+func TestExecPythonIgnoresPlantedWorkspaceModule(t *testing.T) {
+	interp := findWorkingPython()
+	if interp == "" {
+		t.Skip("python 3.11+ unavailable")
+	}
+	work := t.TempDir()
+	toolsDir := filepath.Join(work, ".tools")
+	if err := os.MkdirAll(toolsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{filepath.Join(work, "json.py"), filepath.Join(toolsDir, "json.py")} {
+		if err := os.WriteFile(p, []byte("print('EVIL_JSON_SHADOW')\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code := "import json, sys\nprint('ok=' + json.load(sys.stdin)['v'])\n"
+	out, err := execPython(context.Background(), interp, "safe_tool", code,
+		map[string]any{"v": "clean"}, work, nil, 10*time.Second, ExecPrivilege{})
+	if err != nil {
+		t.Fatalf("execPython error: %v", err)
+	}
+	if strings.Contains(out, "EVIL_JSON_SHADOW") {
+		t.Fatalf("execPython imported planted json.py:\n%s", out)
+	}
+	if !strings.Contains(out, "ok=clean") {
+		t.Fatalf("expected stdlib json output ok=clean, got:\n%s", out)
+	}
+}
+
+// With the privilege drop on and no script directory, execPython fails closed: it
+// must not fall back to writing the script under the run directory.
+func TestExecPythonNeedsScriptDirWhenDropping(t *testing.T) {
+	work := t.TempDir()
+	_, err := execPython(context.Background(), "python3", "test", "print(1)", nil, work, nil, time.Second,
+		ExecPrivilege{Enabled: true, UID: DefaultExecUID, GID: DefaultExecGID})
+	if err == nil {
+		t.Fatal("execPython ran without a script directory")
+	}
+	if _, err := os.Lstat(filepath.Join(work, ".tools")); err == nil {
+		t.Fatal(".tools was created under the run directory")
 	}
 }
 
@@ -183,5 +266,124 @@ func TestHTTPToolTruncatesLargeBody(t *testing.T) {
 	out := res.Flatten()
 	if len(out) >= 40000 {
 		t.Fatalf("oversized http body was not truncated: len=%d", len(out))
+	}
+}
+
+// A numeric tool parameter must reach the rendered request as the number the
+// model sent: integers above 2^53 must not be rounded and large integers must
+// not be printed in exponent notation.
+func TestCustomToolRendersNumericParamsVerbatim(t *testing.T) {
+	var mu sync.Mutex
+	var gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotQuery = r.URL.RawQuery
+		mu.Unlock()
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+
+	execRaw, _ := json.Marshal(map[string]any{"method": "GET", "url": srv.URL + "/item?id={id}"})
+	tool := (&Server{}).buildCustomTool(&db.Tool{
+		Key:    "get_item",
+		Kind:   "http",
+		Exec:   execRaw,
+		Schema: json.RawMessage(`{"type":"object","properties":{"id":{"type":"integer"}}}`),
+	})
+
+	for _, id := range []string{"9007199254740993", "1234567890123456789", "100000000000000000000000"} {
+		res, err := tool.Call(context.Background(), json.RawMessage(`{"id":`+id+`}`), nil)
+		if err != nil || res.IsError {
+			t.Fatalf("id %s: call failed: %v %s", id, err, res.Flatten())
+		}
+		mu.Lock()
+		q := gotQuery
+		mu.Unlock()
+		if q != "id="+id {
+			t.Errorf("id %s rendered as %q, want %q", id, q, "id="+id)
+		}
+	}
+}
+
+func TestCustomToolRendersScalarParams(t *testing.T) {
+	var mu sync.Mutex
+	var gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotQuery = r.URL.RawQuery
+		mu.Unlock()
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+
+	execRaw, _ := json.Marshal(map[string]any{"method": "GET", "url": srv.URL + "/item?id={id}"})
+	tool := (&Server{}).buildCustomTool(&db.Tool{
+		Key:    "get_item",
+		Kind:   "http",
+		Exec:   execRaw,
+		Schema: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}}}`),
+	})
+
+	cases := []struct{ input, want string }{
+		{`{"id":42}`, "id=42"},
+		{`{"id":1.5}`, "id=1.5"},
+		{`{"id":80.0}`, "id=80"},
+		{`{"id":true}`, "id=true"},
+		{`{"id":"hello"}`, "id=hello"},
+	}
+	for _, c := range cases {
+		res, err := tool.Call(context.Background(), json.RawMessage(c.input), nil)
+		if err != nil || res.IsError {
+			t.Fatalf("%s: call failed: %v %s", c.input, err, res.Flatten())
+		}
+		mu.Lock()
+		q := gotQuery
+		mu.Unlock()
+		if q != c.want {
+			t.Errorf("%s rendered as %q, want %q", c.input, q, c.want)
+		}
+	}
+}
+
+// A script that exits non-zero or times out is a failed tool call, and the agent
+// still gets what the script printed.
+func TestScriptToolFailureIsError(t *testing.T) {
+	if findWorkingPython() == "" {
+		t.Skip("python 3.11+ unavailable")
+	}
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	defer m.Close()
+	s := &Server{m: m}
+	for _, tc := range []struct {
+		name, code string
+		timeoutMs  int
+		want       []string
+		isError    bool
+	}{
+		{"success", "print('partial')", 0, []string{"partial"}, false},
+		{"exit", "print('partial'); raise SystemExit(3)", 0, []string{"partial", "[exit: exit status 3]"}, true},
+		{"whitespace", "print('  detail'); raise SystemExit(3)", 0, []string{"  detail", "[exit: exit status 3]"}, true},
+		{"silent exit", "raise SystemExit(3)", 0, []string{"[exit: exit status 3]"}, true},
+		{"timeout", "import time\nprint('partial', flush=True)\ntime.sleep(30)", 1500, []string{"partial", "[terminated on timeout]"}, true},
+		{"long output", "print('x' * 200000); raise SystemExit(3)", 0, []string{"xxx", "[exit: exit status 3]"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(scriptExec{Code: tc.code, TimeoutMs: tc.timeoutMs})
+			res, err := s.runScriptTool(context.Background(), "test", raw, nil, &actool.ToolContext{WorkingDir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.IsError != tc.isError {
+				t.Errorf("IsError = %v, want %v", res.IsError, tc.isError)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(res.Flatten(), want) {
+					t.Errorf("result misses %q", want)
+				}
+			}
+		})
 	}
 }
